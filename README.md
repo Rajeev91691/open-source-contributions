@@ -8,6 +8,7 @@ Each contribution is archived as a `.diff` / `.patch` file showing the exact cod
 
 | Date | Repository | Pull Request | Title | Status | Diff Archive |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **2026-08-23** | [taksh1507/secret-guard](https://github.com/taksh1507/secret-guard) | [#66](https://github.com/taksh1507/secret-guard/pull/66) | feat(cli): add --stdin and --filename support to scan piped input | **OPEN** | [View Diff](./secret-guard/PR_66_featcli_add_--stdin_and_--filename_support_to_scan_piped_input.diff) |
 | **2026-08-22** | [hariomlohardev/peek](https://github.com/hariomlohardev/peek) | [#146](https://github.com/hariomlohardev/peek/pull/146) | feat: show % of budget for each file in dry-run table (closes #83) | **MERGED** | [View Diff](./peek/PR_146_feat_show_of_budget_for_each_file_in_dry-run_table_closes_83.diff) |
 | **2026-08-22** | [hariomlohardev/peek](https://github.com/hariomlohardev/peek) | [#145](https://github.com/hariomlohardev/peek/pull/145) | feat: add --json option to main command (closes #82) | **OPEN** | [View Diff](./peek/PR_145_feat_add_--json_option_to_main_command_closes_82.diff) |
 | **2026-08-20** | [hariomlohardev/peek](https://github.com/hariomlohardev/peek) | [#144](https://github.com/hariomlohardev/peek/pull/144) | fix: ignore path for --help and make estimate_tokens tests robust | **MERGED** | [View Diff](./peek/PR_144_fix_ignore_path_for_--help_and_make_estimate_tokens_tests_robust.diff) |
