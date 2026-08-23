@@ -1,0 +1,1208 @@
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..7b880e7
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,14 @@
++.git
++.github
++.venv
++venv
++__pycache__
++*.pyc
++tests
++docs
++*.md
++.pytest_cache
++.ruff_cache
++dist
++build
++*.egg-info
+\ No newline at end of file
+diff --git a/.github/actions/secret-guard/action.yml b/.github/actions/secret-guard/action.yml
+new file mode 100644
+index 0000000..798d088
+--- /dev/null
++++ b/.github/actions/secret-guard/action.yml
+@@ -0,0 +1,57 @@
++name: secret-guard
++description: Scan a repository for leaked secrets — GitHub tokens, AWS keys, private keys, and high-entropy strings.
++author: taksh1507
++
++inputs:
++  path:
++    description: File or directory to scan.
++    required: false
++    default: "."
++  exclude:
++    description: Directory names to skip, one per line.
++    required: false
++    default: ""
++  json:
++    description: Emit findings as JSON. Values stay masked unless --show-value is used.
++    required: false
++    default: "false"
++  no-entropy:
++    description: Disable high-entropy string detection.
++    required: false
++    default: "false"
++
++runs:
++  using: composite
++  steps:
++    - name: Set up Python
++      uses: actions/setup-python@v5
++      with:
++        python-version: "3.11"
++
++    - name: Install secret-guard
++      run: pip install --upgrade secret-guard-scan
++      shell: bash
++
++    - name: Run secret-guard scan
++      id: scan
++      env:
++        INPUT_PATH: ${{ inputs.path }}
++        INPUT_EXCLUDE: ${{ inputs.exclude }}
++      run: |
++        extra=()
++        [ "$INPUT_EXCLUDE" != "" ] && while IFS= read -r dir; do
++          [ -n "$dir" ] && extra+=(--exclude "$dir")
++        done <<< "$INPUT_EXCLUDE"
++        if [ "${{ inputs.no-entropy }}" = "true" ]; then
++          extra+=(--no-entropy)
++        fi
++        if [ "${{ inputs.json }}" = "true" ]; then
++          secret-guard scan --json "${extra[@]}" "$INPUT_PATH"
++        else
++          secret-guard scan "${extra[@]}" "$INPUT_PATH"
++        fi
++      shell: bash
++
++branding:
++  icon: shield
++  color: purple
+\ No newline at end of file
+diff --git a/.github/workflows/action-smoke.yml b/.github/workflows/action-smoke.yml
+new file mode 100644
+index 0000000..e634343
+--- /dev/null
++++ b/.github/workflows/action-smoke.yml
+@@ -0,0 +1,58 @@
++name: action-smoke
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++jobs:
++  detect:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Seed a fake secret outside the repo
++        run: |
++          mkdir -p "$RUNNER_TEMP/sg-seed"
++          prefix="ghp_"
++          printf "token = '%s%s'\n" "$prefix" "1234567890abcdefghijklmnopqrstuvwxyz" \
++            > "$RUNNER_TEMP/sg-seed/seed.py"
++
++      - name: Run the action (it must detect the seed and fail)
++        id: scan
++        continue-on-error: true
++        uses: ./.github/actions/secret-guard
++        with:
++          path: ${{ runner.temp }}/sg-seed
++
++      - name: Assert detection failed the scan
++        if: steps.scan.outcome != 'failure'
++        run: |
++          echo "expected the action to fail the job, but it succeeded" >&2
++          exit 1
++
++  exclude-input:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Seed a fake secret inside an excluded subdir
++        run: |
++          mkdir -p "$RUNNER_TEMP/sg-excluded/sub"
++          prefix="ghp_"
++          printf "token = '%s%s'\n" "$prefix" "1234567890abcdefghijklmnopqrstuvwxyz" \
++            > "$RUNNER_TEMP/sg-excluded/sub/seed.py"
++
++      - name: Run the action with the secret excluded (must pass)
++        id: scan
++        continue-on-error: true
++        uses: ./.github/actions/secret-guard
++        with:
++          path: ${{ runner.temp }}/sg-excluded
++          exclude: sub
++
++      - name: Assert the excluded scan passed
++        if: steps.scan.outcome != 'success'
++        run: |
++          echo "expected the excluded scan to pass, but it failed" >&2
++          exit 1
+\ No newline at end of file
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index c9b5bc6..03a0c22 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -42,6 +42,37 @@ jobs:
+           fi
+           echo "smoke test passed: scanner detected the seeded secret"
+ 
++  audit-workflows:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.11"
++      - name: Validate action.yml schema and workflow YAML
++        run: |
++          pip install PyYAML
++          python - <<'PY'
++          import sys
++          import yaml
++
++          with open(".github/actions/secret-guard/action.yml", encoding="utf-8") as fh:
++              action = yaml.safe_load(fh)
++          assert action.get("name") == "secret-guard", "missing name"
++          assert action.get("description"), "missing description"
++          assert action.get("runs", {}).get("using") == "composite", "not a composite action"
++          for key in ("path", "exclude", "json", "no-entropy"):
++              assert key in action.get("inputs", {}), f"missing input {key!r}"
++          for step in action["runs"]["steps"]:
++              if "run" in step:
++                  assert step.get("shell") == "bash", f"step {step.get('name')} lacks bash shell"
++          for wf in ("ci.yml", "action-smoke.yml", "docker-publish.yml", "publish.yml", "release-please.yml", "secret-scan.yml"):
++              path = f".github/workflows/{wf}"
++              with open(path, encoding="utf-8") as fh:
++                  assert yaml.safe_load(fh) is not None, f"{path} is not valid YAML"
++          print("action.yml and workflows are valid")
++          PY
++
+   lint:
+     runs-on: ubuntu-latest
+     steps:
+diff --git a/.github/workflows/docker-publish.yml b/.github/workflows/docker-publish.yml
+new file mode 100644
+index 0000000..6826259
+--- /dev/null
++++ b/.github/workflows/docker-publish.yml
+@@ -0,0 +1,38 @@
++name: Publish Docker image
++
++on:
++  push:
++    tags:
++      - "v*"
++  workflow_dispatch:
++
++permissions:
++  contents: read
++  packages: write
++
++jobs:
++  build-and-push:
++    runs-on: ubuntu-latest
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v4
++
++      - name: Log in to GHCR
++        uses: docker/login-action@v3
++        with:
++          registry: ghcr.io
++          username: ${{ github.actor }}
++          password: ${{ secrets.GITHUB_TOKEN }}
++
++      - name: Extract version from tag
++        id: version
++        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
++
++      - name: Build and push
++        uses: docker/build-push-action@v5
++        with:
++          context: .
++          push: true
++          tags: |
++            ghcr.io/${{ github.repository_owner }}/secret-guard:latest
++            ghcr.io/${{ github.repository_owner }}/secret-guard:${{ steps.version.outputs.version }}
+\ No newline at end of file
+diff --git a/.github/workflows/publish.yml b/.github/workflows/publish.yml
+index bc703cf..89047f3 100644
+--- a/.github/workflows/publish.yml
++++ b/.github/workflows/publish.yml
+@@ -13,7 +13,18 @@ jobs:
+   build:
+     name: Build distribution
+     runs-on: ubuntu-latest
++    outputs:
++      tag_ok: ${{ steps.check.outputs.tag_ok }}
+     steps:
++      - name: Check release tag
++        id: check
++        run: |
++          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" || "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
++            echo "tag_ok=true" >> "$GITHUB_OUTPUT"
++          else
++            echo "tag_ok=false" >> "$GITHUB_OUTPUT"
++            echo "Skipping publish: $GITHUB_REF_NAME is not a vX.Y.Z release tag"
++          fi
+       - uses: actions/checkout@v4
+       - uses: actions/setup-python@v5
+         with:
+@@ -32,6 +43,7 @@ jobs:
+   publish:
+     name: Publish to PyPI
+     needs: build
++    if: needs.build.outputs.tag_ok == 'true'
+     runs-on: ubuntu-latest
+     environment:
+       name: pypi
+diff --git a/.github/workflows/release-please.yml b/.github/workflows/release-please.yml
+index cbe4120..1d05e01 100644
+--- a/.github/workflows/release-please.yml
++++ b/.github/workflows/release-please.yml
+@@ -14,6 +14,6 @@ jobs:
+     steps:
+       - uses: google-github-actions/release-please-action@v4
+         with:
+-          token: ${{ secrets.GITHUB_TOKEN }}
++          token: ${{ secrets.RELEASE_PLEASE_PAT || github.token }}
+           config-file: release-please-config.json
+           manifest-file: .release-please-manifest.json
+\ No newline at end of file
+diff --git a/.github/workflows/secret-scan.yml b/.github/workflows/secret-scan.yml
+new file mode 100644
+index 0000000..c1cc254
+--- /dev/null
++++ b/.github/workflows/secret-scan.yml
+@@ -0,0 +1,13 @@
++name: secret-scan
++
++on:
++  workflow_call:
++
++jobs:
++  scan:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: taksh1507/secret-guard@v1
++        with:
++          path: .
+\ No newline at end of file
+diff --git a/.release-please-manifest.json b/.release-please-manifest.json
+index cda9cbd..cce9240 100644
+--- a/.release-please-manifest.json
++++ b/.release-please-manifest.json
+@@ -1,3 +1,3 @@
+ {
+-  ".": "0.1.2"
++  ".": "0.3.1"
+ }
+\ No newline at end of file
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+new file mode 100644
+index 0000000..92308f3
+--- /dev/null
++++ b/CHANGELOG.md
+@@ -0,0 +1,38 @@
++# Changelog
++
++## [0.3.1](https://github.com/taksh1507/secret-guard/compare/v0.3.0...v0.3.1) (2026-08-18)
++
++
++### Bug Fixes
++
++* point smoke CI and audit at relocated action ([#44](https://github.com/taksh1507/secret-guard/issues/44)) ([bdc4c41](https://github.com/taksh1507/secret-guard/commit/bdc4c41ad9ca467b29a0bb46da468f9b44398ddd))
++
++## [0.3.0](https://github.com/taksh1507/secret-guard/compare/v0.2.0...v0.3.0) (2026-08-18)
++
++
++### Features
++
++* add one-line GitHub Action ([#39](https://github.com/taksh1507/secret-guard/issues/39)) ([d3bb8a1](https://github.com/taksh1507/secret-guard/commit/d3bb8a11202afffcb3645534f1360ac6be1b3cc4))
++* **cli:** add baseline/allowlist support to suppress known intentional findings ([#36](https://github.com/taksh1507/secret-guard/issues/36)) ([9c660a2](https://github.com/taksh1507/secret-guard/commit/9c660a2f845d5fd8c952ab16a83da074e47842b5))
++
++
++### Bug Fixes
++
++* don't run PyPI publish for non-semver tags like v1 ([#40](https://github.com/taksh1507/secret-guard/issues/40)) ([a4e9c03](https://github.com/taksh1507/secret-guard/commit/a4e9c03c9ac4515626e35c4a0f136e0923299c9e))
++
++
++### Documentation
++
++* add Docker usage section to README + fix merge conflict marker in tests ([#35](https://github.com/taksh1507/secret-guard/issues/35)) ([a111738](https://github.com/taksh1507/secret-guard/commit/a1117380c7e57b3f222426fa8b0294689c1caccf))
++
++## [0.2.0](https://github.com/taksh1507/secret-guard/compare/v0.1.2...v0.2.0) (2026-08-18)
++
++
++### Features
++
++* add per-rule scan controls, release automation, and coverage reporting ([#31](https://github.com/taksh1507/secret-guard/issues/31)) ([6a960b5](https://github.com/taksh1507/secret-guard/commit/6a960b569818aab39e42ae58d0a7975904927bdb))
++
++
++### Bug Fixes
++
++* keep release-please tags in v0.x.x format ([#33](https://github.com/taksh1507/secret-guard/issues/33)) ([d80cc8d](https://github.com/taksh1507/secret-guard/commit/d80cc8d760cb4341f7eb5f38359262dded3e5d6f))
+diff --git a/Dockerfile b/Dockerfile
+new file mode 100644
+index 0000000..ba1f652
+--- /dev/null
++++ b/Dockerfile
+@@ -0,0 +1,25 @@
++# syntax=docker/dockerfile:1
++
++# ---- builder: install the published package into a venv ----
++FROM python:3.12-slim AS builder
++
++WORKDIR /build
++RUN python -m venv /opt/venv
++ENV PATH="/opt/venv/bin:$PATH"
++RUN pip install --no-cache-dir --upgrade pip \
++    && pip install --no-cache-dir secret-guard-scan
++
++# ---- runtime: minimal image, non-root user ----
++FROM python:3.12-slim AS runtime
++
++COPY --from=builder /opt/venv /opt/venv
++ENV PATH="/opt/venv/bin:$PATH"
++
++RUN groupadd --gid 1000 scanner \
++    && useradd --uid 1000 --gid scanner --shell /usr/sbin/nologin --create-home scanner
++USER scanner
++
++WORKDIR /code
++
++ENTRYPOINT ["secret-guard"]
++CMD ["--version"]
+\ No newline at end of file
+diff --git a/README.md b/README.md
+index da3b2b4..f57ce6c 100644
+--- a/README.md
++++ b/README.md
+@@ -95,6 +95,77 @@ The CLI is `secret-guard`. You can also run the repo without installing
+ python -m secretguard
+ ```
+ 
++## GitHub Action
++
++The fastest way to add secret scanning to CI, no Docker or Python setup
++needed:
++
++```yaml
++- uses: taksh1507/secret-guard@v1
++```
++
++A leak fails the job. The scanner (and its Python runtime) are installed by
++the action itself.
++
++| Input | Default | Description |
++| --- | --- | --- |
++| `path` | `.` | File or directory to scan |
++| `exclude` | *(empty)* | Directory names to skip, one per line |
++| `json` | `false` | Emit findings as JSON (values still masked) |
++| `no-entropy` | `false` | Disable high-entropy string detection |
++
++Add it to an existing workflow:
++
++```yaml
++steps:
++  - uses: actions/checkout@v4
++  - uses: taksh1507/secret-guard@v1
++    with:
++      path: .
++      json: true
++      exclude: |
++        tests
++        .venv
++```
++
++### Reusable CI workflow
++
++Wrap the action in a reusable workflow your repos can call:
++
++```yaml
++# .github/workflows/secret-scan.yml — call from any repo
++on:
++  workflow_call:
++
++jobs:
++  scan:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: taksh1507/secret-guard@v1
++```
++
++```yaml
++# Consumer: .github/workflows/ci.yml
++jobs:
++  security:
++    uses: taksh1507/secret-guard/.github/workflows/secret-scan.yml@main
++```
++
++## Docker
++
++Run secret-guard in a container — no Python install required:
++
++```bash
++docker run --rm -v "${PWD}:/code" ghcr.io/taksh1507/secret-guard:latest scan /code
++```
++
++The image runs as a non-root user by default. Mount your project directory to `/code` and pass any normal `secret-guard scan` flags after the path, for example:
++
++```bash
++docker run --rm -v "${PWD}:/code" ghcr.io/taksh1507/secret-guard:latest scan /code --no-entropy
++```
++
+ ## Quick start
+ 
+ ```bash
+@@ -144,6 +215,7 @@ options:
+   --skip-rule RULE  Never run the given rule id (repeatable)
+   --only-rule RULE  Run only the given rule id (repeatable)
+   --list-rules      List every available rule id and exit
++  --baseline FILE   Suppress findings listed in a baseline file
+ ```
+ 
+ ### Taming false positives
+@@ -166,6 +238,46 @@ secret-guard scan --list-rules
+ Passing an unknown rule id fails the scan with exit code `2` — so a
+ typo'd `--skip-rule` can never silently disable detection.
+ 
++### Configuration file (`secret-guard.json`)
++
++Prefer a checked-in config over repeating flags in CI. `secret-guard`
++discovers `secret-guard.json` in the scanned directory or any parent:
++
++```json
++{
++  "exclude": ["tests", ".venv"],
++  "no_entropy": false,
++  "skip_rules": ["generic-secret-key"],
++  "only_rules": [],
++  "baseline": []
++}
++```
++
++Command-line flags override config values. Scaffold a starter file with:
++
++```bash
++secret-guard init
++```
++
++### Baselines / allowlist
++
++A baseline lets you acknowledge known, intentional findings so CI stays
++green while new leaks still fail. A baseline file is a JSON document:
++
++```json
++{
++  "baseline": [
++    {"path": "config/rules.json", "rule_id": "generic-secret-key"}
++  ]
++}
++```
++
++`path` + `rule_id` suppress all matching findings; an optional `hash`
++(sha256 of the secret value) suppresses only that exact value. Load it with
++`--baseline baseline.json` or from the `baseline` key of `secret-guard.json`.
++Scanned values are hashed client-side, so the baseline never needs to
++contain the secret itself.
++
+ ### Exit codes
+ 
+ - `0` — no secrets found, or `--help`/`--version`
+diff --git a/action.yml b/action.yml
+new file mode 100644
+index 0000000..798d088
+--- /dev/null
++++ b/action.yml
+@@ -0,0 +1,57 @@
++name: secret-guard
++description: Scan a repository for leaked secrets — GitHub tokens, AWS keys, private keys, and high-entropy strings.
++author: taksh1507
++
++inputs:
++  path:
++    description: File or directory to scan.
++    required: false
++    default: "."
++  exclude:
++    description: Directory names to skip, one per line.
++    required: false
++    default: ""
++  json:
++    description: Emit findings as JSON. Values stay masked unless --show-value is used.
++    required: false
++    default: "false"
++  no-entropy:
++    description: Disable high-entropy string detection.
++    required: false
++    default: "false"
++
++runs:
++  using: composite
++  steps:
++    - name: Set up Python
++      uses: actions/setup-python@v5
++      with:
++        python-version: "3.11"
++
++    - name: Install secret-guard
++      run: pip install --upgrade secret-guard-scan
++      shell: bash
++
++    - name: Run secret-guard scan
++      id: scan
++      env:
++        INPUT_PATH: ${{ inputs.path }}
++        INPUT_EXCLUDE: ${{ inputs.exclude }}
++      run: |
++        extra=()
++        [ "$INPUT_EXCLUDE" != "" ] && while IFS= read -r dir; do
++          [ -n "$dir" ] && extra+=(--exclude "$dir")
++        done <<< "$INPUT_EXCLUDE"
++        if [ "${{ inputs.no-entropy }}" = "true" ]; then
++          extra+=(--no-entropy)
++        fi
++        if [ "${{ inputs.json }}" = "true" ]; then
++          secret-guard scan --json "${extra[@]}" "$INPUT_PATH"
++        else
++          secret-guard scan "${extra[@]}" "$INPUT_PATH"
++        fi
++      shell: bash
++
++branding:
++  icon: shield
++  color: purple
+\ No newline at end of file
+diff --git a/docs/cli.md b/docs/cli.md
+index 9b4dfb6..574c597 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -26,6 +26,16 @@ secret-guard scan [path] [options]
+ | `--skip-rule RULE` | Never run the given rule id (repeatable) |
+ | `--only-rule RULE` | Run only the given rule id (repeatable) |
+ | `--list-rules` | List every available rule id and exit |
++| `--baseline FILE` | Suppress findings listed in a baseline file |
++
++### `init`
++
++```
++secret-guard init
++```
++
++Writes a documented starter `secret-guard.json` into the current directory.
++Fails with exit code `1` if one already exists.
+ 
+ ### `install-hook`
+ 
+@@ -63,4 +73,37 @@ Rule ids are stable slugs (e.g. `github-token`, `aws-access-key-id`,
+   from that set.
+ 
+ Unknown rule ids abort the scan with exit code `2` so a typo can never
+-silently disable a rule.
+\ No newline at end of file
++silently disable a rule.
++
++### `--baseline`
++
++A baseline acknowledges known findings so CI stays green while new leaks
++still fail. It is a JSON document:
++
++```json
++{
++  "baseline": [
++    {"path": "config/rules.json", "rule_id": "generic-secret-key"}
++  ]
++}
++```
++
++`path` + `rule_id` suppress all matching findings; an optional `hash` (sha256
++of the secret value) suppresses only that exact value. The baseline can also
++be read from the `baseline` key of `secret-guard.json`.
++
++### Configuration file (`secret-guard.json`)
++
++`secret-guard` discovers `secret-guard.json` in the scanned directory or any
++parent, then merges it with flags (flags win):
++
++| Key | Type | Meaning |
++| --- | --- | --- |
++| `exclude` | list[str] | Extra directory names to skip |
++| `no_entropy` | bool | Disable entropy detection |
++| `skip_rules` | list[str] | Rule ids to skip |
++| `only_rules` | list[str] | Rule ids to run exclusively |
++| `baseline` | list[object] | Baseline entries (see above) |
++
++Unknown keys, wrong types, or malformed JSON abort the scan with exit code
++`2` and an error on stderr; unknown keys warn on stderr without failing.
+\ No newline at end of file
+diff --git a/pyproject.toml b/pyproject.toml
+index fa9d51e..f8807e5 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
+ 
+ [project]
+ name = "secret-guard-scan"
+-version = "0.1.2"
++version = "0.3.1"
+ description = "Scan your codebase for hardcoded secrets before they get committed."
+ readme = "README.md"
+ requires-python = ">=3.8"
+diff --git a/secretguard/__init__.py b/secretguard/__init__.py
+index 1f77a3f..9b0d420 100644
+--- a/secretguard/__init__.py
++++ b/secretguard/__init__.py
+@@ -1,3 +1,3 @@
+ """secret-guard: scan your codebase for leaked secrets."""
+ 
+-__version__ = "0.1.2"  # x-release-please-version
+\ No newline at end of file
++__version__ = "0.3.1"  # x-release-please-version
+\ No newline at end of file
+diff --git a/secretguard/cli.py b/secretguard/cli.py
+index 3c7d4e3..4d8fe5f 100644
+--- a/secretguard/cli.py
++++ b/secretguard/cli.py
+@@ -1,6 +1,8 @@
+ """Command-line interface for secret-guard."""
+ 
+ import argparse
++import hashlib
++import json
+ import os
+ import subprocess
+ import sys
+@@ -33,6 +35,84 @@ def install_hook(target=".git/hooks/pre-commit"):
+     return 0
+ 
+ 
++def find_config(start_path):
++    """Search upwards from start_path for secret-guard.json."""
++
++    curr = os.path.abspath(start_path)
++    if os.path.isfile(curr):
++        curr = os.path.dirname(curr)
++    while True:
++        config_file = os.path.join(curr, CONFIG_FILENAME)
++        if os.path.isfile(config_file):
++            return config_file
++        parent = os.path.dirname(curr)
++        if parent == curr:
++            break
++        curr = parent
++    return None
++
++
++CONFIG_FILENAME = "secret-guard.json"
++KNOWN_CONFIG_KEYS = {
++    "//", "exclude", "no_entropy", "skip_rules", "only_rules", "baseline",
++}
++
++
++def _config_fatal(message):
++    print(message, file=sys.stderr)
++    sys.exit(2)
++
++
++def _require_list_of(data, key, expected_type, kind, config_path):
++    """Exit(2) unless data[key] is a list of expected_type items."""
++
++    value = data.get(key)
++    if value is None:
++        return
++    if not isinstance(value, list) or not all(
++        isinstance(x, expected_type) for x in value
++    ):
++        _config_fatal(
++            f"Error: '{key}' in {config_path} must be a list of {kind}."
++        )
++
++
++def load_config(config_path):
++    """Load and validate secret-guard.json."""
++
++    try:
++        with open(config_path, encoding="utf-8") as f:
++            data = json.load(f)
++    except json.JSONDecodeError as e:
++        _config_fatal(f"Error parsing {config_path}: {e}")
++    except OSError as e:
++        _config_fatal(f"Error reading {config_path}: {e}")
++
++    if not isinstance(data, dict):
++        _config_fatal(
++            "Error: configuration root in "
++            f"{config_path} must be a JSON object."
++        )
++
++    for key in data:
++        if key not in KNOWN_CONFIG_KEYS:
++            print(
++                f"Warning: Unknown configuration key '{key}' in "
++                f"{config_path}",
++                file=sys.stderr,
++            )
++
++    _require_list_of(data, "exclude", str, "strings", config_path)
++    if "no_entropy" in data and not isinstance(data["no_entropy"], bool):
++        _config_fatal(
++            f"Error: 'no_entropy' in {config_path} must be a boolean."
++        )
++    _require_list_of(data, "skip_rules", str, "strings", config_path)
++    _require_list_of(data, "only_rules", str, "strings", config_path)
++    _require_list_of(data, "baseline", dict, "objects", config_path)
++    return data
++
++
+ def build_parser():
+     parser = argparse.ArgumentParser(
+         prog="secret-guard",
+@@ -68,6 +148,10 @@ def build_parser():
+         "--staged", action="store_true",
+         help="Scan only files staged in git.",
+     )
++    scan.add_argument(
++        "--baseline", metavar="FILE",
++        help="Path to a baseline file containing allowed/suppressed secrets.",
++    )
+     scan.add_argument(
+         "--skip-rule", action="append", default=[], metavar="RULE",
+         help="Never run the given rule id (repeatable). Mixes with --only-rule.",
+@@ -87,6 +171,11 @@ def build_parser():
+     )
+     hooks.set_defaults(func=cmd_install_hook)
+ 
++    init = subparsers.add_parser(
++        "init", help="Initialize a starter configuration file."
++    )
++    init.set_defaults(func=cmd_init)
++
+     return parser
+ 
+ 
+@@ -140,8 +229,62 @@ def list_rules():
+     return 0
+ 
+ 
++def filter_baseline(findings, baseline):
++    if not baseline:
++        return findings
++
++    filtered = []
++    for f in findings:
++        val_hash = hashlib.sha256(f["value"].encode("utf-8")).hexdigest()
++        is_suppressed = False
++        for entry in baseline:
++            entry_path = entry.get("path", "").replace("\\", "/")
++            f_path = f["path"].replace("\\", "/")
++            if entry_path == f_path and entry.get("rule_id") == f.get("rule_id"):
++                if "hash" in entry:
++                    if entry["hash"] == val_hash:
++                        is_suppressed = True
++                        break
++                else:
++                    is_suppressed = True
++                    break
++        if not is_suppressed:
++            filtered.append(f)
++    return filtered
++
++
++def resolve_baseline(args, config):
++    """Return the list of suppressed findings from CLI --baseline or config."""
++
++    baseline_path = getattr(args, "baseline", None)
++    if baseline_path:
++        try:
++            with open(baseline_path, encoding="utf-8") as f:
++                return json.load(f).get("baseline", [])
++        except (OSError, json.JSONDecodeError, AttributeError) as e:
++            print(f"Error loading baseline file: {e}", file=sys.stderr)
++            sys.exit(2)
++    return config.get("baseline", [])
++
++
+ def cmd_scan(args):
+-    unknown = unknown_rule_ids(args.skip_rule + args.only_rule)
++    scan_path = "." if args.staged else args.path
++    config_file = find_config(scan_path)
++    config = {}
++    if config_file:
++        config = load_config(config_file)
++
++    # CLI flags override config values
++    exclude = args.exclude if args.exclude else config.get("exclude", [])
++    if args.skip_rule or args.only_rule:
++        skip_rules = args.skip_rule
++        only_rules = args.only_rule
++    else:
++        skip_rules = config.get("skip_rules", [])
++        only_rules = config.get("only_rules", [])
++    no_entropy = args.no_entropy or config.get("no_entropy", False)
++
++    unknown = unknown_rule_ids(skip_rules + only_rules)
+     if unknown:
+         print(
+             "unknown rule id{}: {}".format(
+@@ -157,11 +300,15 @@ def cmd_scan(args):
+     if args.list_rules:
+         return list_rules()
+ 
++    baseline = resolve_baseline(args, config)
++
+     if args.staged:
+         files = staged_files()
+         scanner = Scanner(
+-            ".", excludes=args.exclude, skip_rules=args.skip_rule,
+-            only_rules=args.only_rule,
++            ".",
++            excludes=exclude,
++            skip_rules=skip_rules,
++            only_rules=only_rules,
+         )
+         findings = []
+         for rel in files:
+@@ -174,12 +321,16 @@ def cmd_scan(args):
+             findings.extend(scanner.scan_text(rel, text))
+     else:
+         scanner = Scanner(
+-            args.path, excludes=args.exclude, skip_rules=args.skip_rule,
+-            only_rules=args.only_rule,
++            args.path,
++            excludes=exclude,
++            skip_rules=skip_rules,
++            only_rules=only_rules,
+         )
+-        scanner.include_entropy = not args.no_entropy
++        scanner.include_entropy = not no_entropy
+         findings = scanner.scan()
+ 
++    findings = filter_baseline(findings, baseline)
++
+     if args.json:
+         print(
+             format_json(
+@@ -196,6 +347,37 @@ def cmd_scan(args):
+     return 1 if findings else 0
+ 
+ 
++def cmd_init(args):
++    path = CONFIG_FILENAME
++    if os.path.exists(path):
++        print(
++            f"Error: {path} already exists in the current directory.",
++            file=sys.stderr,
++        )
++        return 1
++
++    config_content = {
++        "//": (
++            "Secret-Guard Configuration File. Refer to "
++            "https://github.com/taksh1507/secret-guard for details."
++        ),
++        "exclude": [],
++        "no_entropy": False,
++        "skip_rules": [],
++        "only_rules": [],
++    }
++
++    try:
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump(config_content, f, indent=2)
++            f.write("\n")
++        print(f"Initialized starter configuration at {path}")
++        return 0
++    except OSError as e:
++        print(f"Error writing starter configuration: {e}", file=sys.stderr)
++        return 1
++
++
+ def cmd_install_hook(args):
+     return install_hook()
+ 
+diff --git a/secretguard/rules.py b/secretguard/rules.py
+index 7c5a6bd..c5c11f9 100644
+--- a/secretguard/rules.py
++++ b/secretguard/rules.py
+@@ -92,6 +92,24 @@ RULES = [
+         severity="high",
+         description="Stripe live secret API key.",
+     ),
++    _r(
++        r"sk-[a-z0-9]{48}|sk-proj-[a-z0-9_-]{20,}",
++        "OpenAI API Key",
++        severity="high",
++        description="OpenAI API key.",
++    ),
++    _r(
++        r"sk-ant-[a-z0-9_-]{20,}",
++        "Anthropic API Key",
++        severity="high",
++        description="Anthropic API key.",
++    ),
++    _r(
++        r"[a-z0-9_-]{24,28}\.[a-z0-9_-]{6}\.[a-z0-9_-]{27,45}",
++        "Discord Bot Token",
++        severity="high",
++        description="Discord API bot token.",
++    ),
+     _r(
+         r"npm_[a-z0-9]{36}",
+         "npm Token",
+diff --git a/secretguard/scanner.py b/secretguard/scanner.py
+index 648d3f0..eb860b9 100644
+--- a/secretguard/scanner.py
++++ b/secretguard/scanner.py
+@@ -141,7 +141,7 @@ class Scanner:
+                     self._make_finding(
+                         rel_path,
+                         key,
+-                        "Environment File Secret",
++                        {"name": "Environment File Secret", "id": DOTENV_RULE_ID},
+                         "high",
+                         line_no,
+                         f"Assigned in a {base} file (value masked).",
+@@ -160,7 +160,7 @@ class Scanner:
+                 self._make_finding(
+                     rel_path,
+                     match.group(),
+-                    rule["name"],
++                    {"name": rule["name"], "id": rule["id"]},
+                     rule["severity"],
+                     line,
+                     rule["description"],
+@@ -176,7 +176,7 @@ class Scanner:
+                     self._make_finding(
+                         rel_path,
+                         value,
+-                        "High Entropy String",
++                        {"name": "High Entropy String", "id": ENTROPY_RULE_ID},
+                         "low",
+                         line,
+                         f"Detected via Shannon entropy ({entropy:.2f} bits/char).",
+@@ -186,12 +186,13 @@ class Scanner:
+ 
+     @staticmethod
+     def _make_finding(
+-        path, value, rule, severity, line, description, reveal=False
++        path, value, rule_info, severity, line, description, reveal=False
+     ):
+         finding = Finding(
+             path=path,
+             value=value,
+-            rule=rule,
++            rule=rule_info["name"],
++            rule_id=rule_info["id"],
+             severity=severity,
+             line=line,
+             description=description,
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index fd22474..cf60af7 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -1,5 +1,7 @@
+ """End-to-end tests for the secret-guard command line."""
+ 
++import hashlib
++import json
+ import os
+ import shutil
+ import subprocess
+@@ -164,6 +166,141 @@ class CliTest(unittest.TestCase):
+             self.assertEqual(result.returncode, 2)
+             self.assertIn("unknown rule id", result.stderr)
+ 
++    def test_scan_loads_valid_config(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            # Set up a config that excludes "wip" directory
++            Path(tmp, "secret-guard.json").write_text(
++                '{"exclude": ["wip"], "no_entropy": true}',
++                encoding="utf-8"
++            )
++            Path(tmp, "wip").mkdir()
++            Path(tmp, "wip", "secret.py").write_text(
++                f"TOKEN = '{SECRET}'", encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0) # Excluded, so clean!
++
++    def test_scan_cli_overrides_config(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            # Config skips "GitHub Token"
++            Path(tmp, "secret-guard.json").write_text(
++                '{"skip_rules": ["github-token"], "no_entropy": true}',
++                encoding="utf-8"
++            )
++            Path(tmp, "secret.py").write_text(
++                f"x = '{SECRET}'", encoding="utf-8"
++            )
++            # Without CLI flag, it is skipped
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0)
++
++            # With CLI only-rule, it runs anyway (CLI overrides config)
++            result2 = self.run_cli(tmp, "scan", "--only-rule", "github-token", ".")
++            self.assertEqual(result2.returncode, 1)
++            self.assertIn("GitHub Token", result2.stdout)
++
++    def test_scan_config_warning_on_unknown_keys(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            Path(tmp, "secret-guard.json").write_text(
++                '{"unknown_key": "val"}',
++                encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0)
++            self.assertIn(
++                "Warning: Unknown configuration key 'unknown_key'",
++                result.stderr,
++            )
++
++    def test_scan_config_malformed_json_errors(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            Path(tmp, "secret-guard.json").write_text(
++                '{"exclude": ',
++                encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 2)
++            self.assertIn("Error parsing", result.stderr)
++
++    def test_init_scaffolds_documented_starter_file(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            result = self.run_cli(tmp, "init")
++            self.assertEqual(result.returncode, 0)
++            config_file = Path(tmp, "secret-guard.json")
++            self.assertTrue(config_file.exists())
++            content = config_file.read_text(encoding="utf-8")
++            self.assertIn("Secret-Guard Configuration File", content)
++
++            # Load and verify it's valid JSON
++            data = json.loads(content)
++            self.assertIn("exclude", data)
++            self.assertIn("//", data)
++
++    def test_init_errors_if_file_exists(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            config_file = Path(tmp, "secret-guard.json")
++            config_file.write_text("existing", encoding="utf-8")
++            result = self.run_cli(tmp, "init")
++            self.assertEqual(result.returncode, 1)
++            self.assertIn("already exists", result.stderr)
++
++    def test_scan_baseline_suppression(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            # Create a file with a secret
++            test_file = Path(tmp, "test.py")
++            secret_val = "ghp_123456789012345678901234567890123456"
++            test_file.write_text(f"token = '{secret_val}'", encoding="utf-8")
++            
++            # Without baseline, it detects it
++            result = self.run_cli(tmp, "scan", "--only-rule", "github-token", ".")
++            self.assertEqual(result.returncode, 1)
++            
++            # Calculate secret hash
++            sec_hash = hashlib.sha256(secret_val.encode("utf-8")).hexdigest()
++            
++            # Create baseline file (hash matched)
++            baseline_file = Path(tmp, "baseline.json")
++            baseline_content = {
++                "baseline": [
++                    {
++                        "path": "test.py",
++                        "rule_id": "github-token",
++                        "hash": sec_hash
++                    }
++                ]
++            }
++            baseline_file.write_text(json.dumps(baseline_content), encoding="utf-8")
++            
++            # With baseline file, it is suppressed (exit code 0)
++            result2 = self.run_cli(
++                tmp,
++                "scan",
++                "--only-rule",
++                "github-token",
++                "--baseline",
++                str(baseline_file),
++                ".",
++            )
++            self.assertEqual(result2.returncode, 0)
++
++            # Test baseline in secret-guard.json
++            config_file = Path(tmp, "secret-guard.json")
++            config_content = {
++                "only_rules": ["github-token"],
++                "baseline": [
++                    {
++                        "path": "test.py",
++                        "rule_id": "github-token",
++                        "hash": sec_hash
++                    }
++                ]
++            }
++            config_file.write_text(json.dumps(config_content), encoding="utf-8")
++            
++            # Runs automatically from config file, suppressed!
++            result3 = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result3.returncode, 0)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+\ No newline at end of file
+diff --git a/tests/test_rules.py b/tests/test_rules.py
+index 8c84ab9..109aeb6 100644
+--- a/tests/test_rules.py
++++ b/tests/test_rules.py
+@@ -88,6 +88,28 @@ class RuleDetectionTest(unittest.TestCase):
+             rule_names("sk-live-1234567890abcdefghijklmnopqrstuvwxyz"),
+         )
+ 
++    def test_openai_api_key(self):
++        self.assertIn(
++            "OpenAI API Key",
++            rule_names("key = sk-" + "a" * 48),
++        )
++        self.assertIn(
++            "OpenAI API Key",
++            rule_names("key = sk-proj-" + "a" * 20),
++        )
++
++    def test_anthropic_api_key(self):
++        self.assertIn(
++            "Anthropic API Key",
++            rule_names("key = sk-ant-" + "a" * 20),
++        )
++
++    def test_discord_bot_token(self):
++        self.assertIn(
++            "Discord Bot Token",
++            rule_names("token = 123456789012345678901234.123456.123456789012345678901234567890"),
++        )
++
+     def test_npm_token(self):
+         self.assertIn(
+             "npm Token",
+@@ -329,7 +351,5 @@ class DotenvValueParsingTest(unittest.TestCase):
+ 
+ 
+ 
+-
+-
+ if __name__ == "__main__":
+     unittest.main()
+\ No newline at end of file

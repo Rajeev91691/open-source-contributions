@@ -1,0 +1,262 @@
+diff --git a/secretguard/cli.py b/secretguard/cli.py
+index 3c7d4e3..dc9bfb3 100644
+--- a/secretguard/cli.py
++++ b/secretguard/cli.py
+@@ -1,6 +1,7 @@
+ """Command-line interface for secret-guard."""
+ 
+ import argparse
++import json
+ import os
+ import subprocess
+ import sys
+@@ -33,6 +34,63 @@ def install_hook(target=".git/hooks/pre-commit"):
+     return 0
+ 
+ 
++def find_config(start_path):
++    """Search upwards from start_path for secret-guard.json."""
++    curr = os.path.abspath(start_path)
++    if os.path.isfile(curr):
++        curr = os.path.dirname(curr)
++    while True:
++        config_file = os.path.join(curr, "secret-guard.json")
++        if os.path.isfile(config_file):
++            return config_file
++        parent = os.path.dirname(curr)
++        if parent == curr:
++            break
++        curr = parent
++    return None
++
++
++def load_config(config_path):
++    """Load and validate secret-guard.json."""
++    try:
++        with open(config_path, "r", encoding="utf-8") as f:
++            data = json.load(f)
++    except json.JSONDecodeError as e:
++        print(f"Error parsing {config_path}: {e}", file=sys.stderr)
++        sys.exit(2)
++    except Exception as e:
++        print(f"Error reading {config_path}: {e}", file=sys.stderr)
++        sys.exit(2)
++    
++    if not isinstance(data, dict):
++        print(f"Error: configuration root in {config_path} must be a JSON object.", file=sys.stderr)
++        sys.exit(2)
++        
++    known_keys = {"exclude", "no_entropy", "skip_rules", "only_rules", "//"}
++    for key in data:
++        if key not in known_keys:
++            print(f"Warning: Unknown configuration key '{key}' in {config_path}", file=sys.stderr)
++            
++    if "exclude" in data:
++        if not isinstance(data["exclude"], list) or not all(isinstance(x, str) for x in data["exclude"]):
++            print(f"Error: 'exclude' in {config_path} must be a list of strings.", file=sys.stderr)
++            sys.exit(2)
++    if "no_entropy" in data:
++        if not isinstance(data["no_entropy"], bool):
++            print(f"Error: 'no_entropy' in {config_path} must be a boolean.", file=sys.stderr)
++            sys.exit(2)
++    if "skip_rules" in data:
++        if not isinstance(data["skip_rules"], list) or not all(isinstance(x, str) for x in data["skip_rules"]):
++            print(f"Error: 'skip_rules' in {config_path} must be a list of strings.", file=sys.stderr)
++            sys.exit(2)
++    if "only_rules" in data:
++        if not isinstance(data["only_rules"], list) or not all(isinstance(x, str) for x in data["only_rules"]):
++            print(f"Error: 'only_rules' in {config_path} must be a list of strings.", file=sys.stderr)
++            sys.exit(2)
++            
++    return data
++
++
+ def build_parser():
+     parser = argparse.ArgumentParser(
+         prog="secret-guard",
+@@ -87,6 +145,11 @@ def build_parser():
+     )
+     hooks.set_defaults(func=cmd_install_hook)
+ 
++    init = subparsers.add_parser(
++        "init", help="Initialize a starter configuration file."
++    )
++    init.set_defaults(func=cmd_init)
++
+     return parser
+ 
+ 
+@@ -141,7 +204,23 @@ def list_rules():
+ 
+ 
+ def cmd_scan(args):
+-    unknown = unknown_rule_ids(args.skip_rule + args.only_rule)
++    scan_path = "." if args.staged else args.path
++    config_file = find_config(scan_path)
++    config = {}
++    if config_file:
++        config = load_config(config_file)
++
++    # CLI flags override config values
++    exclude = args.exclude if args.exclude else config.get("exclude", [])
++    if args.skip_rule or args.only_rule:
++        skip_rules = args.skip_rule
++        only_rules = args.only_rule
++    else:
++        skip_rules = config.get("skip_rules", [])
++        only_rules = config.get("only_rules", [])
++    no_entropy = args.no_entropy or config.get("no_entropy", False)
++
++    unknown = unknown_rule_ids(skip_rules + only_rules)
+     if unknown:
+         print(
+             "unknown rule id{}: {}".format(
+@@ -160,8 +239,10 @@ def cmd_scan(args):
+     if args.staged:
+         files = staged_files()
+         scanner = Scanner(
+-            ".", excludes=args.exclude, skip_rules=args.skip_rule,
+-            only_rules=args.only_rule,
++            ".",
++            excludes=exclude,
++            skip_rules=skip_rules,
++            only_rules=only_rules,
+         )
+         findings = []
+         for rel in files:
+@@ -174,10 +255,12 @@ def cmd_scan(args):
+             findings.extend(scanner.scan_text(rel, text))
+     else:
+         scanner = Scanner(
+-            args.path, excludes=args.exclude, skip_rules=args.skip_rule,
+-            only_rules=args.only_rule,
++            args.path,
++            excludes=exclude,
++            skip_rules=skip_rules,
++            only_rules=only_rules,
+         )
+-        scanner.include_entropy = not args.no_entropy
++        scanner.include_entropy = not no_entropy
+         findings = scanner.scan()
+ 
+     if args.json:
+@@ -196,6 +279,31 @@ def cmd_scan(args):
+     return 1 if findings else 0
+ 
+ 
++def cmd_init(args):
++    path = "secret-guard.json"
++    if os.path.exists(path):
++        print(f"Error: {path} already exists in the current directory.", file=sys.stderr)
++        return 1
++        
++    config_content = {
++        "//": "Secret-Guard Configuration File. Refer to https://github.com/taksh1507/secret-guard for details.",
++        "exclude": [],
++        "no_entropy": False,
++        "skip_rules": [],
++        "only_rules": []
++    }
++    
++    try:
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump(config_content, f, indent=2)
++            f.write("\n")
++        print(f"Initialized starter configuration at {path}")
++        return 0
++    except Exception as e:
++        print(f"Error writing starter configuration: {e}", file=sys.stderr)
++        return 1
++
++
+ def cmd_install_hook(args):
+     return install_hook()
+ 
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index fd22474..319a6ae 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -164,6 +164,82 @@ class CliTest(unittest.TestCase):
+             self.assertEqual(result.returncode, 2)
+             self.assertIn("unknown rule id", result.stderr)
+ 
++    def test_scan_loads_valid_config(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            # Set up a config that excludes "wip" directory
++            Path(tmp, "secret-guard.json").write_text(
++                '{"exclude": ["wip"], "no_entropy": true}',
++                encoding="utf-8"
++            )
++            Path(tmp, "wip").mkdir()
++            Path(tmp, "wip", "secret.py").write_text(
++                f"TOKEN = '{SECRET}'", encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0) # Excluded, so clean!
++
++    def test_scan_cli_overrides_config(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            # Config skips "GitHub Token"
++            Path(tmp, "secret-guard.json").write_text(
++                '{"skip_rules": ["github-token"], "no_entropy": true}',
++                encoding="utf-8"
++            )
++            Path(tmp, "secret.py").write_text(
++                f"x = '{SECRET}'", encoding="utf-8"
++            )
++            # Without CLI flag, it is skipped
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0)
++
++            # With CLI only-rule, it runs anyway (CLI overrides config)
++            result2 = self.run_cli(tmp, "scan", "--only-rule", "github-token", ".")
++            self.assertEqual(result2.returncode, 1)
++            self.assertIn("GitHub Token", result2.stdout)
++
++    def test_scan_config_warning_on_unknown_keys(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            Path(tmp, "secret-guard.json").write_text(
++                '{"unknown_key": "val"}',
++                encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0)
++            self.assertIn("Warning: Unknown configuration key 'unknown_key'", result.stderr)
++
++    def test_scan_config_malformed_json_errors(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            Path(tmp, "secret-guard.json").write_text(
++                '{"exclude": ',
++                encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 2)
++            self.assertIn("Error parsing", result.stderr)
++
++    def test_init_scaffolds_documented_starter_file(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            result = self.run_cli(tmp, "init")
++            self.assertEqual(result.returncode, 0)
++            config_file = Path(tmp, "secret-guard.json")
++            self.assertTrue(config_file.exists())
++            content = config_file.read_text(encoding="utf-8")
++            self.assertIn("Secret-Guard Configuration File", content)
++            
++            # Load and verify it's valid JSON
++            import json
++            data = json.loads(content)
++            self.assertIn("exclude", data)
++            self.assertIn("//", data)
++
++    def test_init_errors_if_file_exists(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            config_file = Path(tmp, "secret-guard.json")
++            config_file.write_text("existing", encoding="utf-8")
++            result = self.run_cli(tmp, "init")
++            self.assertEqual(result.returncode, 1)
++            self.assertIn("already exists", result.stderr)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+\ No newline at end of file

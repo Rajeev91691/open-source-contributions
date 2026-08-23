@@ -1,0 +1,259 @@
+diff --git a/myModule/azure_scanner.py b/myModule/azure_scanner.py
+index 993c7fd..ec88052 100644
+--- a/myModule/azure_scanner.py
++++ b/myModule/azure_scanner.py
+@@ -4,6 +4,8 @@ import subprocess
+ from azure.identity import DefaultAzureCredential
+ from azure.mgmt.compute import ComputeManagementClient
+ from azure.mgmt.network import NetworkManagementClient
++from azure.mgmt.sql import SqlManagementClient
++from azure.monitor.querymetrics import MetricsClient
+ 
+ class AzureResourceScanner:
+     """
+@@ -19,6 +21,8 @@ class AzureResourceScanner:
+         # Initialize Azure SDK Management Clients
+         self.compute_client = ComputeManagementClient(self.credential, self.subscription_id)
+         self.network_client = NetworkManagementClient(self.credential, self.subscription_id)
++        self.sql_client = SqlManagementClient(self.credential, self.subscription_id)
++        self.monitor_client = MetricsClient("https://global.metrics.monitor.azure.com", self.credential)
+ 
+     def scan_unattached_disks(self):
+         """Discovers managed disks where managed_by is None."""
+@@ -71,11 +75,67 @@ class AzureResourceScanner:
+                 
+         return orphaned_ips
+ 
++    def scan_idle_sql_databases(self, sql_client=None, monitor_client=None):
++        """Discovers SQL databases with low or zero CPU/DTU usage over the past 7 days."""
++        print("🔍 Scanning Azure SQL API for idle databases...")
++        idle_dbs = []
++        s_client = sql_client or self.sql_client
++        m_client = monitor_client or self.monitor_client
++        
++        from datetime import datetime, timezone, timedelta
++        end_time = datetime.now(timezone.utc)
++        start_time = end_time - timedelta(days=7)
++        
++        try:
++            servers = s_client.servers.list()
++            for server in servers:
++                resource_group = server.id.split("/")[4] if "/" in server.id else "Unknown"
++                databases = s_client.databases.list_by_server(resource_group, server.name)
++                for db in databases:
++                    if db.name.lower() == "master":
++                        continue
++                        
++                    cpu_avg = 0.0
++                    dtu_avg = 0.0
++                    try:
++                        metrics_response = m_client.query_resource(
++                            db.id,
++                            metric_names=["cpu_percent", "dtu_consumption_percent"],
++                            timespan=(start_time, end_time)
++                        )
++                        for metric in metrics_response.metrics:
++                            if metric.name == "cpu_percent" and metric.timeseries:
++                                vals = [v.average for v in metric.timeseries[0].data if v.average is not None]
++                                cpu_avg = sum(vals) / len(vals) if vals else 0.0
++                            elif metric.name == "dtu_consumption_percent" and metric.timeseries:
++                                vals = [v.average for v in metric.timeseries[0].data if v.average is not None]
++                                dtu_avg = sum(vals) / len(vals) if vals else 0.0
++                    except Exception as e:
++                        print(f"    ⚠️ Could not query metrics for DB {db.name}: {e}")
++                        cpu_avg = 0.0
++                        dtu_avg = 0.0
++                        
++                    if cpu_avg < 1.0 and dtu_avg < 1.0:
++                        idle_dbs.append({
++                            "resource_id": db.id,
++                            "name": db.name,
++                            "type": "SqlDatabase",
++                            "resource_group": resource_group,
++                            "location": db.location,
++                            "status": "Idle / Low Usage",
++                            "estimated_monthly_cost_usd": 15.00
++                        })
++        except Exception as e:
++            print(f"❌ Error scanning SQL databases: {e}")
++            
++        return idle_dbs
++
+     def scan_all(self):
+         """Executes a full scan across all supported resource types."""
+         disks = self.scan_unattached_disks()
+         ips = self.scan_unassigned_public_ips()
+-        return disks + ips
++        dbs = self.scan_idle_sql_databases()
++        return disks + ips + dbs
+ 
+ if __name__ == "__main__":
+     # Helper to automatically retrieve Subscription ID from active Azure CLI session
+diff --git a/myModule/reporter.py b/myModule/reporter.py
+index 399ca23..4d565fa 100644
+--- a/myModule/reporter.py
++++ b/myModule/reporter.py
+@@ -31,6 +31,8 @@ class FinOpsReporter:
+                 self.total_savings_usd += 1.60  # Default benchmark cost for test disks
+             elif res_type == "public_ip":
+                 self.total_savings_usd += 3.60  # Default benchmark cost for unassigned IPs
++            elif res_type == "sql_database":
++                self.total_savings_usd += 15.00
+ 
+     def export_reports(self, subscription_id: str, mode: str):
+         """Generates both JSON and Markdown report artifacts."""
+@@ -52,11 +54,16 @@ class FinOpsReporter:
+                 res_type = item.get("type")
+                 est_cost = item.get("estimated_monthly_cost_usd", 0.0)
+                 
++                if res_type == "SqlDatabase":
++                    reasoning = f"The SQL database '{res_name}' has been idle/unused with <1% CPU/DTU usage over the past 7 days."
++                else:
++                    reasoning = f"The unattached/unassigned {res_type} poses a cost risk."
++                
+                 live_findings.append({
+                     "resource_name": res_name,
+                     "risk_level": "LOW",
+                     "recommended_action": "TAG_FOR_DELETION",
+-                    "reasoning": f"The unattached/unassigned {res_type} poses a cost risk.",
++                    "reasoning": reasoning,
+                     "estimated_savings_usd": est_cost,
+                     "dry_run_executed": dry_run
+                 })
+diff --git a/requirements.txt b/requirements.txt
+index 7877c97..000e6fb 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,5 +1,8 @@
+ azure-identity
+ azure-mgmt-compute
+ azure-mgmt-network
++azure-mgmt-sql
++azure-monitor-query
+ groq
+ python-dotenv
++
+diff --git a/tests/test_azure_scanner.py b/tests/test_azure_scanner.py
+new file mode 100644
+index 0000000..86a2160
+--- /dev/null
++++ b/tests/test_azure_scanner.py
+@@ -0,0 +1,118 @@
++import unittest
++from unittest.mock import MagicMock, patch
++from myModule.azure_scanner import AzureResourceScanner
++
++class TestAzureResourceScanner(unittest.TestCase):
++    @patch('myModule.azure_scanner.DefaultAzureCredential')
++    @patch('myModule.azure_scanner.ComputeManagementClient')
++    @patch('myModule.azure_scanner.NetworkManagementClient')
++    @patch('myModule.azure_scanner.SqlManagementClient')
++    @patch('myModule.azure_scanner.MetricsClient')
++    def setUp(self, mock_monitor_client_class, mock_sql_client_class, mock_network_client_class, mock_compute_client_class, mock_credential_class):
++        self.subscription_id = "test-sub-1234"
++        self.scanner = AzureResourceScanner(self.subscription_id)
++        
++        self.mock_compute_client = self.scanner.compute_client
++        self.mock_network_client = self.scanner.network_client
++        self.mock_sql_client = self.scanner.sql_client
++        self.mock_monitor_client = self.scanner.monitor_client
++
++    def test_scan_unattached_disks(self):
++        mock_disk_attached = MagicMock()
++        mock_disk_attached.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk1"
++        mock_disk_attached.name = "disk1"
++        mock_disk_attached.managed_by = "some-vm"
++        mock_disk_attached.disk_size_gb = 128
++        mock_disk_attached.location = "eastus"
++
++        mock_disk_unattached = MagicMock()
++        mock_disk_unattached.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk2"
++        mock_disk_unattached.name = "disk2"
++        mock_disk_unattached.managed_by = None
++        mock_disk_unattached.disk_size_gb = 32
++        mock_disk_unattached.location = "eastus"
++
++        self.mock_compute_client.disks.list.return_value = [mock_disk_attached, mock_disk_unattached]
++
++        results = self.scanner.scan_unattached_disks()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "disk2")
++        self.assertEqual(results[0]["status"], "Unattached")
++
++    def test_scan_unassigned_public_ips(self):
++        mock_ip_assigned = MagicMock()
++        mock_ip_assigned.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip1"
++        mock_ip_assigned.name = "ip1"
++        mock_ip_assigned.ip_configuration = MagicMock()
++        mock_ip_assigned.ip_address = "1.2.3.4"
++        mock_ip_assigned.location = "eastus"
++
++        mock_ip_unassigned = MagicMock()
++        mock_ip_unassigned.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip2"
++        mock_ip_unassigned.name = "ip2"
++        mock_ip_unassigned.ip_configuration = None
++        mock_ip_unassigned.ip_address = "5.6.7.8"
++        mock_ip_unassigned.location = "eastus"
++
++        self.mock_network_client.public_ip_addresses.list_all.return_value = [mock_ip_assigned, mock_ip_unassigned]
++
++        results = self.scanner.scan_unassigned_public_ips()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "ip2")
++        self.assertEqual(results[0]["status"], "Unassociated")
++
++    def test_scan_idle_sql_databases(self):
++        server = MagicMock()
++        server.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Sql/servers/srv1"
++        server.name = "srv1"
++        self.mock_sql_client.servers.list.return_value = [server]
++
++        db1 = MagicMock()
++        db1.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Sql/servers/srv1/databases/db1"
++        db1.name = "db1"
++        db1.location = "eastus"
++
++        db_master = MagicMock()
++        db_master.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Sql/servers/srv1/databases/master"
++        db_master.name = "master"
++        db_master.location = "eastus"
++
++        self.mock_sql_client.databases.list_by_server.return_value = [db1, db_master]
++
++        metric_cpu = MagicMock()
++        metric_cpu.name = "cpu_percent"
++        ts_cpu = MagicMock()
++        val_cpu1 = MagicMock(average=0.5)
++        val_cpu2 = MagicMock(average=0.2)
++        ts_cpu.data = [val_cpu1, val_cpu2]
++        metric_cpu.timeseries = [ts_cpu]
++
++        metric_dtu = MagicMock()
++        metric_dtu.name = "dtu_consumption_percent"
++        ts_dtu = MagicMock()
++        val_dtu1 = MagicMock(average=0.1)
++        val_dtu2 = MagicMock(average=0.3)
++        ts_dtu.data = [val_dtu1, val_dtu2]
++        metric_dtu.timeseries = [ts_dtu]
++
++        metrics_response = MagicMock()
++        metrics_response.metrics = [metric_cpu, metric_dtu]
++        self.mock_monitor_client.query_resource.return_value = metrics_response
++
++        results = self.scanner.scan_idle_sql_databases()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "db1")
++        self.assertEqual(results[0]["status"], "Idle / Low Usage")
++        self.assertEqual(results[0]["type"], "SqlDatabase")
++        self.assertEqual(results[0]["estimated_monthly_cost_usd"], 15.00)
++
++    def test_scan_all(self):
++        self.mock_compute_client.disks.list.return_value = []
++        self.mock_network_client.public_ip_addresses.list_all.return_value = []
++        self.mock_sql_client.servers.list.return_value = []
++
++        results = self.scanner.scan_all()
++        self.assertEqual(results, [])
++
++if __name__ == "__main__":
++    unittest.main()

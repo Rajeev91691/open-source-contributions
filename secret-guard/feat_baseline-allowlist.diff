@@ -1,0 +1,422 @@
+diff --git a/secretguard/cli.py b/secretguard/cli.py
+index 3c7d4e3..fdef887 100644
+--- a/secretguard/cli.py
++++ b/secretguard/cli.py
+@@ -1,10 +1,13 @@
+ """Command-line interface for secret-guard."""
+ 
+ import argparse
++import json
+ import os
+ import subprocess
++import hashlib
+ import sys
+ 
++
+ from . import __version__
+ from .reporter import format_console, format_json
+ from .rules import RULES, SPECIAL_RULES, unknown_rule_ids
+@@ -33,6 +36,67 @@ def install_hook(target=".git/hooks/pre-commit"):
+     return 0
+ 
+ 
++def find_config(start_path):
++    """Search upwards from start_path for secret-guard.json."""
++    curr = os.path.abspath(start_path)
++    if os.path.isfile(curr):
++        curr = os.path.dirname(curr)
++    while True:
++        config_file = os.path.join(curr, "secret-guard.json")
++        if os.path.isfile(config_file):
++            return config_file
++        parent = os.path.dirname(curr)
++        if parent == curr:
++            break
++        curr = parent
++    return None
++
++
++def load_config(config_path):
++    """Load and validate secret-guard.json."""
++    try:
++        with open(config_path, "r", encoding="utf-8") as f:
++            data = json.load(f)
++    except json.JSONDecodeError as e:
++        print(f"Error parsing {config_path}: {e}", file=sys.stderr)
++        sys.exit(2)
++    except Exception as e:
++        print(f"Error reading {config_path}: {e}", file=sys.stderr)
++        sys.exit(2)
++    
++    if not isinstance(data, dict):
++        print(f"Error: configuration root in {config_path} must be a JSON object.", file=sys.stderr)
++        sys.exit(2)
++        
++    known_keys = {"exclude", "no_entropy", "skip_rules", "only_rules", "baseline", "//"}
++    for key in data:
++        if key not in known_keys:
++            print(f"Warning: Unknown configuration key '{key}' in {config_path}", file=sys.stderr)
++            
++    if "exclude" in data:
++        if not isinstance(data["exclude"], list) or not all(isinstance(x, str) for x in data["exclude"]):
++            print(f"Error: 'exclude' in {config_path} must be a list of strings.", file=sys.stderr)
++            sys.exit(2)
++    if "no_entropy" in data:
++        if not isinstance(data["no_entropy"], bool):
++            print(f"Error: 'no_entropy' in {config_path} must be a boolean.", file=sys.stderr)
++            sys.exit(2)
++    if "skip_rules" in data:
++        if not isinstance(data["skip_rules"], list) or not all(isinstance(x, str) for x in data["skip_rules"]):
++            print(f"Error: 'skip_rules' in {config_path} must be a list of strings.", file=sys.stderr)
++            sys.exit(2)
++    if "only_rules" in data:
++        if not isinstance(data["only_rules"], list) or not all(isinstance(x, str) for x in data["only_rules"]):
++            print(f"Error: 'only_rules' in {config_path} must be a list of strings.", file=sys.stderr)
++            sys.exit(2)
++    if "baseline" in data:
++        if not isinstance(data["baseline"], list) or not all(isinstance(x, dict) for x in data["baseline"]):
++            print(f"Error: 'baseline' in {config_path} must be a list of objects.", file=sys.stderr)
++            sys.exit(2)
++            
++    return data
++
++
+ def build_parser():
+     parser = argparse.ArgumentParser(
+         prog="secret-guard",
+@@ -68,6 +132,10 @@ def build_parser():
+         "--staged", action="store_true",
+         help="Scan only files staged in git.",
+     )
++    scan.add_argument(
++        "--baseline", metavar="FILE",
++        help="Path to a baseline file containing allowed/suppressed secrets.",
++    )
+     scan.add_argument(
+         "--skip-rule", action="append", default=[], metavar="RULE",
+         help="Never run the given rule id (repeatable). Mixes with --only-rule.",
+@@ -87,6 +155,11 @@ def build_parser():
+     )
+     hooks.set_defaults(func=cmd_install_hook)
+ 
++    init = subparsers.add_parser(
++        "init", help="Initialize a starter configuration file."
++    )
++    init.set_defaults(func=cmd_init)
++
+     return parser
+ 
+ 
+@@ -140,8 +213,48 @@ def list_rules():
+     return 0
+ 
+ 
++def filter_baseline(findings, baseline):
++    if not baseline:
++        return findings
++
++    filtered = []
++    for f in findings:
++        val_hash = hashlib.sha256(f["value"].encode("utf-8")).hexdigest()
++        is_suppressed = False
++        for entry in baseline:
++            entry_path = entry.get("path", "").replace("\\", "/")
++            f_path = f["path"].replace("\\", "/")
++            if entry_path == f_path and entry.get("rule_id") == f.get("rule_id"):
++                if "hash" in entry:
++                    if entry["hash"] == val_hash:
++                        is_suppressed = True
++                        break
++                else:
++                    is_suppressed = True
++                    break
++        if not is_suppressed:
++            filtered.append(f)
++    return filtered
++
++
+ def cmd_scan(args):
+-    unknown = unknown_rule_ids(args.skip_rule + args.only_rule)
++    scan_path = "." if args.staged else args.path
++    config_file = find_config(scan_path)
++    config = {}
++    if config_file:
++        config = load_config(config_file)
++
++    # CLI flags override config values
++    exclude = args.exclude if args.exclude else config.get("exclude", [])
++    if args.skip_rule or args.only_rule:
++        skip_rules = args.skip_rule
++        only_rules = args.only_rule
++    else:
++        skip_rules = config.get("skip_rules", [])
++        only_rules = config.get("only_rules", [])
++    no_entropy = args.no_entropy or config.get("no_entropy", False)
++
++    unknown = unknown_rule_ids(skip_rules + only_rules)
+     if unknown:
+         print(
+             "unknown rule id{}: {}".format(
+@@ -157,11 +270,26 @@ def cmd_scan(args):
+     if args.list_rules:
+         return list_rules()
+ 
++    # Load baseline if provided via CLI or config file
++    baseline = []
++    if getattr(args, "baseline", None):
++        try:
++            with open(args.baseline, "r", encoding="utf-8") as f:
++                baseline_data = json.load(f)
++                baseline = baseline_data.get("baseline", [])
++        except Exception as e:
++            print(f"Error loading baseline file: {e}", file=sys.stderr)
++            return 2
++    else:
++        baseline = config.get("baseline", [])
++
+     if args.staged:
+         files = staged_files()
+         scanner = Scanner(
+-            ".", excludes=args.exclude, skip_rules=args.skip_rule,
+-            only_rules=args.only_rule,
++            ".",
++            excludes=exclude,
++            skip_rules=skip_rules,
++            only_rules=only_rules,
+         )
+         findings = []
+         for rel in files:
+@@ -174,12 +302,16 @@ def cmd_scan(args):
+             findings.extend(scanner.scan_text(rel, text))
+     else:
+         scanner = Scanner(
+-            args.path, excludes=args.exclude, skip_rules=args.skip_rule,
+-            only_rules=args.only_rule,
++            args.path,
++            excludes=exclude,
++            skip_rules=skip_rules,
++            only_rules=only_rules,
+         )
+-        scanner.include_entropy = not args.no_entropy
++        scanner.include_entropy = not no_entropy
+         findings = scanner.scan()
+ 
++    findings = filter_baseline(findings, baseline)
++
+     if args.json:
+         print(
+             format_json(
+@@ -196,6 +328,31 @@ def cmd_scan(args):
+     return 1 if findings else 0
+ 
+ 
++def cmd_init(args):
++    path = "secret-guard.json"
++    if os.path.exists(path):
++        print(f"Error: {path} already exists in the current directory.", file=sys.stderr)
++        return 1
++        
++    config_content = {
++        "//": "Secret-Guard Configuration File. Refer to https://github.com/taksh1507/secret-guard for details.",
++        "exclude": [],
++        "no_entropy": False,
++        "skip_rules": [],
++        "only_rules": []
++    }
++    
++    try:
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump(config_content, f, indent=2)
++            f.write("\n")
++        print(f"Initialized starter configuration at {path}")
++        return 0
++    except Exception as e:
++        print(f"Error writing starter configuration: {e}", file=sys.stderr)
++        return 1
++
++
+ def cmd_install_hook(args):
+     return install_hook()
+ 
+diff --git a/secretguard/scanner.py b/secretguard/scanner.py
+index 648d3f0..38723f1 100644
+--- a/secretguard/scanner.py
++++ b/secretguard/scanner.py
+@@ -142,6 +142,7 @@ class Scanner:
+                         rel_path,
+                         key,
+                         "Environment File Secret",
++                        DOTENV_RULE_ID,
+                         "high",
+                         line_no,
+                         f"Assigned in a {base} file (value masked).",
+@@ -161,6 +162,7 @@ class Scanner:
+                     rel_path,
+                     match.group(),
+                     rule["name"],
++                    rule["id"],
+                     rule["severity"],
+                     line,
+                     rule["description"],
+@@ -177,6 +179,7 @@ class Scanner:
+                         rel_path,
+                         value,
+                         "High Entropy String",
++                        ENTROPY_RULE_ID,
+                         "low",
+                         line,
+                         f"Detected via Shannon entropy ({entropy:.2f} bits/char).",
+@@ -186,12 +189,13 @@ class Scanner:
+ 
+     @staticmethod
+     def _make_finding(
+-        path, value, rule, severity, line, description, reveal=False
++        path, value, rule, rule_id, severity, line, description, reveal=False
+     ):
+         finding = Finding(
+             path=path,
+             value=value,
+             rule=rule,
++            rule_id=rule_id,
+             severity=severity,
+             line=line,
+             description=description,
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index fd22474..999a2da 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -164,6 +164,133 @@ class CliTest(unittest.TestCase):
+             self.assertEqual(result.returncode, 2)
+             self.assertIn("unknown rule id", result.stderr)
+ 
++    def test_scan_loads_valid_config(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            # Set up a config that excludes "wip" directory
++            Path(tmp, "secret-guard.json").write_text(
++                '{"exclude": ["wip"], "no_entropy": true}',
++                encoding="utf-8"
++            )
++            Path(tmp, "wip").mkdir()
++            Path(tmp, "wip", "secret.py").write_text(
++                f"TOKEN = '{SECRET}'", encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0) # Excluded, so clean!
++
++    def test_scan_cli_overrides_config(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            # Config skips "GitHub Token"
++            Path(tmp, "secret-guard.json").write_text(
++                '{"skip_rules": ["github-token"], "no_entropy": true}',
++                encoding="utf-8"
++            )
++            Path(tmp, "secret.py").write_text(
++                f"x = '{SECRET}'", encoding="utf-8"
++            )
++            # Without CLI flag, it is skipped
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0)
++
++            # With CLI only-rule, it runs anyway (CLI overrides config)
++            result2 = self.run_cli(tmp, "scan", "--only-rule", "github-token", ".")
++            self.assertEqual(result2.returncode, 1)
++            self.assertIn("GitHub Token", result2.stdout)
++
++    def test_scan_config_warning_on_unknown_keys(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            Path(tmp, "secret-guard.json").write_text(
++                '{"unknown_key": "val"}',
++                encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 0)
++            self.assertIn("Warning: Unknown configuration key 'unknown_key'", result.stderr)
++
++    def test_scan_config_malformed_json_errors(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            Path(tmp, "secret-guard.json").write_text(
++                '{"exclude": ',
++                encoding="utf-8"
++            )
++            result = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result.returncode, 2)
++            self.assertIn("Error parsing", result.stderr)
++
++    def test_init_scaffolds_documented_starter_file(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            result = self.run_cli(tmp, "init")
++            self.assertEqual(result.returncode, 0)
++            config_file = Path(tmp, "secret-guard.json")
++            self.assertTrue(config_file.exists())
++            content = config_file.read_text(encoding="utf-8")
++            self.assertIn("Secret-Guard Configuration File", content)
++            
++            # Load and verify it's valid JSON
++            import json
++            data = json.loads(content)
++            self.assertIn("exclude", data)
++            self.assertIn("//", data)
++
++    def test_init_errors_if_file_exists(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            config_file = Path(tmp, "secret-guard.json")
++            config_file.write_text("existing", encoding="utf-8")
++            result = self.run_cli(tmp, "init")
++            self.assertEqual(result.returncode, 1)
++            self.assertIn("already exists", result.stderr)
++
++    def test_scan_baseline_suppression(self):
++        import hashlib
++        import json
++        with tempfile.TemporaryDirectory() as tmp:
++            # Create a file with a secret
++            test_file = Path(tmp, "test.py")
++            secret_val = "ghp_123456789012345678901234567890123456"
++            test_file.write_text(f"token = '{secret_val}'", encoding="utf-8")
++            
++            # Without baseline, it detects it
++            result = self.run_cli(tmp, "scan", "--only-rule", "github-token", ".")
++            self.assertEqual(result.returncode, 1)
++            
++            # Calculate secret hash
++            sec_hash = hashlib.sha256(secret_val.encode("utf-8")).hexdigest()
++            
++            # Create baseline file (hash matched)
++            baseline_file = Path(tmp, "baseline.json")
++            baseline_content = {
++                "baseline": [
++                    {
++                        "path": "test.py",
++                        "rule_id": "github-token",
++                        "hash": sec_hash
++                    }
++                ]
++            }
++            baseline_file.write_text(json.dumps(baseline_content), encoding="utf-8")
++            
++            # With baseline file, it is suppressed (exit code 0)
++            result2 = self.run_cli(tmp, "scan", "--only-rule", "github-token", "--baseline", str(baseline_file), ".")
++            self.assertEqual(result2.returncode, 0)
++
++            # Test baseline in secret-guard.json
++            config_file = Path(tmp, "secret-guard.json")
++            config_content = {
++                "only_rules": ["github-token"],
++                "baseline": [
++                    {
++                        "path": "test.py",
++                        "rule_id": "github-token",
++                        "hash": sec_hash
++                    }
++                ]
++            }
++            config_file.write_text(json.dumps(config_content), encoding="utf-8")
++            
++            # Runs automatically from config file, suppressed!
++            result3 = self.run_cli(tmp, "scan", ".")
++            self.assertEqual(result3.returncode, 0)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+\ No newline at end of file

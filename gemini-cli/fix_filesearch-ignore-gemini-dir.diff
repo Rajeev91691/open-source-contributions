@@ -1,0 +1,33 @@
+diff --git a/packages/core/src/utils/filesearch/ignore.test.ts b/packages/core/src/utils/filesearch/ignore.test.ts
+index 04db54a..4b750cb 100644
+--- a/packages/core/src/utils/filesearch/ignore.test.ts
++++ b/packages/core/src/utils/filesearch/ignore.test.ts
+@@ -155,4 +155,15 @@ describe('loadIgnoreRules', () => {
+     const dirFilter = ignore.getDirectoryFilter();
+     expect(dirFilter('.git/')).toBe(true);
+   });
++
++  it('should always add .gemini to the ignore list', async () => {
++    tmpDir = await createTmpDir({});
++    const service = new FileDiscoveryService(tmpDir, {
++      respectGitIgnore: false,
++      respectGeminiIgnore: false,
++    });
++    const ignore = loadIgnoreRules(service, []);
++    const dirFilter = ignore.getDirectoryFilter();
++    expect(dirFilter('.gemini/')).toBe(true);
++  });
+ });
+diff --git a/packages/core/src/utils/filesearch/ignore.ts b/packages/core/src/utils/filesearch/ignore.ts
+index 890b541..04349e3 100644
+--- a/packages/core/src/utils/filesearch/ignore.ts
++++ b/packages/core/src/utils/filesearch/ignore.ts
+@@ -29,7 +29,7 @@ export function loadIgnoreRules(
+     }
+   }
+ 
+-  const allIgnoreDirs = ['.git', ...ignoreDirs];
++  const allIgnoreDirs = ['.git', '.gemini', ...ignoreDirs];
+   ignorer.add(
+     allIgnoreDirs.map((dir) => {
+       if (dir.endsWith('/')) {

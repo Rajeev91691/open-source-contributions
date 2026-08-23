@@ -1,0 +1,291 @@
+diff --git a/myModule/reporter.py b/myModule/reporter.py
+index 97d561a..399ca23 100644
+--- a/myModule/reporter.py
++++ b/myModule/reporter.py
+@@ -35,44 +35,103 @@ class FinOpsReporter:
+     def export_reports(self, subscription_id: str, mode: str):
+         """Generates both JSON and Markdown report artifacts."""
+         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
++        dry_run = (mode == "DRY-RUN (SAFE)")
++
++        # 1. Trigger an automatic re-scan/state refresh
++        print("[STATUS] Re-scanning infrastructure to confirm state changes...")
++        from .azure_scanner import AzureResourceScanner
++        scanner = AzureResourceScanner(subscription_id=subscription_id)
+         
+-        # 1. Export JSON Audit Log
+-        json_filename = os.path.join(self.output_dir, f"finops_audit_{timestamp_str}.json")
++        live_findings = []
++        try:
++            # Try to scan live Azure infrastructure
++            scanned = scanner.scan_all()
++            for item in scanned:
++                # Map scanned resource to findings schema
++                res_name = item.get("name")
++                res_type = item.get("type")
++                est_cost = item.get("estimated_monthly_cost_usd", 0.0)
++                
++                live_findings.append({
++                    "resource_name": res_name,
++                    "risk_level": "LOW",
++                    "recommended_action": "TAG_FOR_DELETION",
++                    "reasoning": f"The unattached/unassigned {res_type} poses a cost risk.",
++                    "estimated_savings_usd": est_cost,
++                    "dry_run_executed": dry_run
++                })
++        except Exception:
++            # If live scanning fails (e.g. sandbox mode), filter the initial findings file
++            print("[WARNING] Live Azure scan failed (Sandbox Mode). Filtering resolved resources locally...")
++            initial_findings_file = "finops_audit_report.json"
++            initial_findings = []
++            if os.path.isfile(initial_findings_file):
++                try:
++                    with open(initial_findings_file, "r") as f:
++                        initial_data = json.load(f)
++                        initial_findings = initial_data.get("findings", [])
++                except Exception:
++                    pass
++            
++            # Determine which resources were successfully deleted
++            deleted_resources = set()
++            for action in self.audit_log:
++                if action.get("tool") == "delete_azure_resource" and action.get("status") == "EXECUTED":
++                    deleted_resources.add(action.get("arguments", {}).get("resource_name"))
++            
++            # Filter out deleted resources
++            for finding in initial_findings:
++                if finding.get("resource_name") not in deleted_resources:
++                    finding["dry_run_executed"] = dry_run
++                    live_findings.append(finding)
++
++        # 2. Export JSON Audit Logs
+         json_data = {
+-            "subscription_id": subscription_id,
+-            "execution_mode": mode,
++            "project": "FinOpsSentinel",
+             "timestamp": datetime.utcnow().isoformat() + "Z",
+-            "estimated_monthly_savings_usd": round(self.total_savings_usd, 2),
+-            "audit_trail": self.audit_log
++            "dry_run": dry_run,
++            "subscription_id": subscription_id,
++            "total_orphaned_assets": len(live_findings),
++            "findings": live_findings
+         }
+-        
+-        with open(json_filename, "w") as f:
++
++        # Write to finops_audit_report.json in the root
++        with open("finops_audit_report.json", "w", encoding="utf-8") as f:
+             json.dump(json_data, f, indent=2)
+ 
+-        # Also write to latest JSON pointer
+-        with open(os.path.join(self.output_dir, "audit_latest.json"), "w") as f:
++        # Write to reports/finops_audit_report.json
++        with open(os.path.join(self.output_dir, "finops_audit_report.json"), "w", encoding="utf-8") as f:
+             json.dump(json_data, f, indent=2)
+ 
+-        # 2. Export Markdown Summary Report
++        # Write to audit_latest.json
++        with open(os.path.join(self.output_dir, "audit_latest.json"), "w", encoding="utf-8") as f:
++            json.dump(json_data, f, indent=2)
++
++        # Also write the timestamped version
++        json_filename = os.path.join(self.output_dir, f"finops_audit_{timestamp_str}.json")
++        with open(json_filename, "w", encoding="utf-8") as f:
++            json.dump(json_data, f, indent=2)
++
++        # 3. Export Markdown Summary Report
+         md_filename = os.path.join(self.output_dir, f"finops_report_{timestamp_str}.md")
+-        md_content = self._generate_markdown(subscription_id, mode)
++        md_content = self._generate_markdown(subscription_id, mode, live_findings)
+ 
+-        with open(md_filename, "w") as f:
++        with open(md_filename, "w", encoding="utf-8") as f:
+             f.write(md_content)
+ 
+         # Also write to latest Markdown pointer
+-        with open(os.path.join(self.output_dir, "report_latest.md"), "w") as f:
++        with open(os.path.join(self.output_dir, "report_latest.md"), "w", encoding="utf-8") as f:
+             f.write(md_content)
+ 
+         print("\n" + "="*50)
+-        print("📊 FINOPSSENTINEL REPORT GENERATED")
++        print("[REPORT] FINOPSSENTINEL REPORT GENERATED")
+         print("="*50)
+-        print(f"📁 JSON Audit Log : {json_filename}")
+-        print(f"📝 Markdown Report: {md_filename}")
+-        print(f"💰 Estimated Monthly Savings: ${round(self.total_savings_usd, 2)} USD")
++        print(f"  • JSON Audit Log : {json_filename}")
++        print(f"  • Markdown Report: {md_filename}")
++        print(f"  • Estimated Monthly Savings: ${round(self.total_savings_usd, 2)} USD")
+         print("="*50 + "\n")
+ 
+-    def _generate_markdown(self, subscription_id: str, mode: str) -> str:
++    def _generate_markdown(self, subscription_id: str, mode: str, live_findings: list) -> str:
+         """Helper to build a styled Markdown report."""
+         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+         
+@@ -85,7 +144,23 @@ class FinOpsReporter:
+ 
+ ---
+ 
+-## 📑 Action Log Details
++## 🔍 Live Findings (Remaining Active Issues: {len(live_findings)})
++
++"""
++        if not live_findings:
++            md += "*No active orphaned assets remaining! Infrastructure is clean.*\n\n"
++        else:
++            md += "| Resource Name | Risk Level | Recommended Action | Estimated Savings |\n"
++            md += "| :--- | :--- | :--- | :--- |\n"
++            for finding in live_findings:
++                name = finding.get("resource_name")
++                risk = finding.get("risk_level")
++                action = finding.get("recommended_action")
++                savings = finding.get("estimated_savings_usd", 0.0)
++                md += f"| `{name}` | `{risk}` | `{action}` | `${savings:.2f} USD` |\n"
++            md += "\n"
++
++        md += """## 📑 Action Log Details
+ 
+ | Timestamp (UTC) | Tool Name | Target Resource / Arguments | Execution Status |
+ | :--- | :--- | :--- | :--- |
+diff --git a/myModule/tools.py b/myModule/tools.py
+index 2fad767..1532523 100644
+--- a/myModule/tools.py
++++ b/myModule/tools.py
+@@ -144,17 +144,23 @@ class ToolRegistry:
+         """Dispatches execution to the corresponding cloud handler."""
+         # Azure Tools
+         if tool_name == "scan_orphaned_disks":
+-            return self.scan_orphaned_disks()
++            return self.scanner.scan_unattached_disks()
+         elif tool_name == "scan_unassigned_public_ips":
+-            return self.scan_unassigned_public_ips()
++            return self.scanner.scan_unassigned_public_ips()
+         elif tool_name == "tag_azure_resource":
+-            return self.tag_azure_resource(arguments.get("resource_id"), arguments.get("tags", {}))
++            success = self.remediator.tag_resource(arguments.get("resource_id"), arguments.get("tags", {}))
++            return {"status": "success" if success else "error"}
+         elif tool_name == "delete_azure_resource":
+-            return self.delete_azure_resource(
+-                arguments.get("resource_group"),
+-                arguments.get("resource_name"),
+-                arguments.get("resource_type")
+-            )
++            res_group = arguments.get("resource_group")
++            res_name = arguments.get("resource_name")
++            res_type = arguments.get("resource_type")
++            if res_type == "disk":
++                success = self.remediator.delete_unattached_disk(res_group, res_name)
++            elif res_type == "public_ip":
++                success = self.remediator.delete_unassigned_public_ip(res_group, res_name)
++            else:
++                return {"status": "error", "message": f"Unknown resource type: {res_type}"}
++            return {"status": "success" if success else "error"}
+         
+         # Multi-Cloud Mock Endpoints (Extensible for AWS / GCP SDKs)
+         elif tool_name == "scan_aws_unattached_ebs":
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..7a8947f
+--- /dev/null
++++ b/tests/__init__.py
+@@ -0,0 +1 @@
++# Make tests a package
+diff --git a/tests/test_reporter.py b/tests/test_reporter.py
+new file mode 100644
+index 0000000..e16b614
+--- /dev/null
++++ b/tests/test_reporter.py
+@@ -0,0 +1,90 @@
++import unittest
++import os
++import json
++import shutil
++from pathlib import Path
++from myModule.reporter import FinOpsReporter
++
++class ReporterStateFlushTest(unittest.TestCase):
++    def setUp(self):
++        # Create a temp output directory
++        self.output_dir = "temp_reports"
++        self.reporter = FinOpsReporter(output_dir=self.output_dir)
++        
++        # Write a mock initial finops_audit_report.json at root
++        self.initial_data = {
++            "project": "FinOpsSentinel",
++            "timestamp": "2026-08-10T03:46:05.826982+00:00",
++            "dry_run": False,
++            "subscription_id": "test-sub",
++            "total_orphaned_assets": 2,
++            "findings": [
++                {
++                    "resource_name": "test-disk-to-delete",
++                    "risk_level": "LOW",
++                    "recommended_action": "TAG_FOR_DELETION",
++                    "reasoning": "Test disk",
++                    "estimated_savings_usd": 1.6,
++                    "dry_run_executed": False
++                },
++                {
++                    "resource_name": "test-disk-to-keep",
++                    "risk_level": "LOW",
++                    "recommended_action": "TAG_FOR_DELETION",
++                    "reasoning": "Test disk to keep",
++                    "estimated_savings_usd": 3.6,
++                    "dry_run_executed": False
++                }
++            ]
++        }
++        
++        # Save a backup of existing finops_audit_report.json if it exists
++        self.backup_file = Path("finops_audit_report.json.bak")
++        self.main_file = Path("finops_audit_report.json")
++        if self.main_file.exists():
++            shutil.copy(self.main_file, self.backup_file)
++            
++        with open(self.main_file, "w") as f:
++            json.dump(self.initial_data, f, indent=2)
++
++    def tearDown(self):
++        # Cleanup temp directory
++        if os.path.exists(self.output_dir):
++            shutil.rmtree(self.output_dir)
++            
++        # Restore backup of finops_audit_report.json
++        if self.backup_file.exists():
++            shutil.copy(self.backup_file, self.main_file)
++            self.backup_file.unlink()
++        elif self.main_file.exists():
++            self.main_file.unlink()
++
++    def test_remediation_removes_resolved_resource_from_reports(self):
++        # Simulate deleting 'test-disk-to-delete'
++        self.reporter.log_action(
++            tool_name="delete_azure_resource",
++            args={"resource_name": "test-disk-to-delete", "resource_type": "disk", "resource_group": "rg"},
++            result={"status": "success"},
++            status="EXECUTED"
++        )
++        
++        # Export reports (scanning will fail/revert to local sandbox mock filtering)
++        self.reporter.export_reports(subscription_id="test-sub", mode="LIVE APPLY")
++        
++        # Verify the root finops_audit_report.json has only the non-deleted resource
++        with open(self.main_file, "r") as f:
++            report_data = json.load(f)
++            
++        findings = report_data.get("findings", [])
++        self.assertEqual(len(findings), 1)
++        self.assertEqual(findings[0]["resource_name"], "test-disk-to-keep")
++        
++        # Verify reports/report_latest.md exists and only contains test-disk-to-keep
++        md_file = Path(self.output_dir) / "report_latest.md"
++        self.assertTrue(md_file.exists())
++        md_content = md_file.read_text(encoding="utf-8")
++        self.assertIn("| `test-disk-to-keep` |", md_content)
++        self.assertNotIn("| `test-disk-to-delete` |", md_content)
++
++if __name__ == "__main__":
++    unittest.main()
