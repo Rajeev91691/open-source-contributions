@@ -1,0 +1,12 @@
+diff --git a/cnames_active.js b/cnames_active.js
+index 0a0f62df823..557a92653b2 100644
+--- a/cnames_active.js
++++ b/cnames_active.js
+@@ -2672,6 +2672,7 @@ var cnames_active = {
+   "rafaelmangolin": "rafaelmangolin.github.io", // noCF? (don´t add this in a new PR)
+   "rahul": "rahulsukla.github.io/rahul", // noCF? (don´t add this in a new PR)
+   "rahulbussa": "rahulbussa.github.io",
++  "rajeevnandan": "rajeevnandan-portfolio.netlify.app",
+   "ralmaz": "ralmaz.github.io",
+   "ralphi": "yonjah.github.io/ralphi",
+   "random-item": "ultirequiem.github.io/random_item",

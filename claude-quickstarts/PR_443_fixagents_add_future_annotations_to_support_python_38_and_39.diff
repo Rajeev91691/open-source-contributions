@@ -1,0 +1,96 @@
+diff --git a/README.md b/README.md
+index b74156990..51164bcb6 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@ Claude Quickstarts is a collection of projects designed to help developers quick
+ 
+ ## Getting Started
+ 
+-To use these quickstarts, you'll need an Claude API key. If you don't have one yet, you can sign up for free at [console.anthropic.com](https://console.anthropic.com).
++To use these quickstarts, you'll need a Claude API key. If you don't have one yet, you can sign up for free at [console.anthropic.com](https://console.anthropic.com).
+ 
+ ## Available Quickstarts
+ 
+diff --git a/agents/agent.py b/agents/agent.py
+index 35365eea2..1b76b7dfc 100644
+--- a/agents/agent.py
++++ b/agents/agent.py
+@@ -1,5 +1,7 @@
+ """Agent implementation with Claude API and tools."""
+ 
++from __future__ import annotations
++
+ import asyncio
+ import os
+ from contextlib import AsyncExitStack
+diff --git a/agents/tools/base.py b/agents/tools/base.py
+index 0cdb752d6..41bee6fa5 100644
+--- a/agents/tools/base.py
++++ b/agents/tools/base.py
+@@ -1,5 +1,7 @@
+ """Base tool definitions for the agent framework."""
+ 
++from __future__ import annotations
++
+ from dataclasses import dataclass
+ from typing import Any
+ 
+diff --git a/agents/tools/mcp_tool.py b/agents/tools/mcp_tool.py
+index dc3146299..2dd98fd2f 100644
+--- a/agents/tools/mcp_tool.py
++++ b/agents/tools/mcp_tool.py
+@@ -1,5 +1,7 @@
+ """Tools that interface with MCP servers."""
+ 
++from __future__ import annotations
++
+ from typing import Any
+ from .base import Tool
+ from ..utils.connections import MCPConnection
+diff --git a/agents/tools/web_search.py b/agents/tools/web_search.py
+index 76d11e39b..7a4ee63f2 100644
+--- a/agents/tools/web_search.py
++++ b/agents/tools/web_search.py
+@@ -1,5 +1,7 @@
+ """Web search server tool for the agent framework."""
+ 
++from __future__ import annotations
++
+ from dataclasses import dataclass
+ from typing import Any, Optional
+ 
+diff --git a/agents/utils/connections.py b/agents/utils/connections.py
+index 82eca3be7..3742a7aae 100644
+--- a/agents/utils/connections.py
++++ b/agents/utils/connections.py
+@@ -1,5 +1,7 @@
+ """Connection handling for MCP servers."""
+ 
++from __future__ import annotations
++
+ from abc import ABC, abstractmethod
+ from contextlib import AsyncExitStack
+ from typing import Any
+diff --git a/agents/utils/history_util.py b/agents/utils/history_util.py
+index 4b8d383a8..4e22750f4 100644
+--- a/agents/utils/history_util.py
++++ b/agents/utils/history_util.py
+@@ -1,5 +1,7 @@
+ """Message history with token tracking and prompt caching."""
+ 
++from __future__ import annotations
++
+ from typing import Any
+ 
+ 
+diff --git a/agents/utils/tool_util.py b/agents/utils/tool_util.py
+index 763fb749e..35e21c12c 100644
+--- a/agents/utils/tool_util.py
++++ b/agents/utils/tool_util.py
+@@ -1,5 +1,7 @@
+ """Tool execution utility with parallel execution support."""
+ 
++from __future__ import annotations
++
+ import asyncio
+ from typing import Any

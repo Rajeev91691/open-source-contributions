@@ -1,0 +1,13 @@
+diff --git a/src/pages/TrustCenter.tsx b/src/pages/TrustCenter.tsx
+index 48f5f24..cc01c37 100644
+--- a/src/pages/TrustCenter.tsx
++++ b/src/pages/TrustCenter.tsx
+@@ -12,8 +12,6 @@ import {
+ import { Shield, Download, ShieldCheck, Lock, Eye } from "lucide-react";
+ import { toast } from "@/hooks/use-toast";
+ import Navbar from "@/components/landing/Navbar";
+-import { useAuth } from "@/hooks/useAuth";
+-import { supabase } from "@/integrations/supabase/client";
+ 
+ export const handleDataExport = async (userId: string) => {
+   if (!userId) throw new Error("User ID is required for export");

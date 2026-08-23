@@ -1,0 +1,65 @@
+diff --git a/secretguard/rules.py b/secretguard/rules.py
+index 7c5a6bd..c5c11f9 100644
+--- a/secretguard/rules.py
++++ b/secretguard/rules.py
+@@ -92,6 +92,24 @@ def _r(pattern, name, severity="medium", description=""):
+         severity="high",
+         description="Stripe live secret API key.",
+     ),
++    _r(
++        r"sk-[a-z0-9]{48}|sk-proj-[a-z0-9_-]{20,}",
++        "OpenAI API Key",
++        severity="high",
++        description="OpenAI API key.",
++    ),
++    _r(
++        r"sk-ant-[a-z0-9_-]{20,}",
++        "Anthropic API Key",
++        severity="high",
++        description="Anthropic API key.",
++    ),
++    _r(
++        r"[a-z0-9_-]{24,28}\.[a-z0-9_-]{6}\.[a-z0-9_-]{27,45}",
++        "Discord Bot Token",
++        severity="high",
++        description="Discord API bot token.",
++    ),
+     _r(
+         r"npm_[a-z0-9]{36}",
+         "npm Token",
+diff --git a/tests/test_rules.py b/tests/test_rules.py
+index 3abe304..830cba1 100644
+--- a/tests/test_rules.py
++++ b/tests/test_rules.py
+@@ -88,6 +88,31 @@ def test_stripe_secret_key(self):
+             rule_names("sk-live-1234567890abcdefghijklmnopqrstuvwxyz"),
+         )
+ 
++    def test_openai_api_key(self):
++        self.assertIn(
++            "OpenAI API Key",
++            rule_names("key = sk-" + "a" * 48),
++        )
++        self.assertIn(
++            "OpenAI API Key",
++            rule_names("key = sk-proj-" + "a" * 20),
++        )
++
++    def test_anthropic_api_key(self):
++        self.assertIn(
++            "Anthropic API Key",
++            rule_names("key = sk-ant-" + "a" * 20),
++        )
++
++    def test_discord_bot_token(self):
++        self.assertIn(
++            "Discord Bot Token",
++            rule_names(
++                "token = 123456789012345678901234."
++                "123456.123456789012345678901234567890"
++            ),
++        )
++
+     def test_npm_token(self):
+         self.assertIn(
+             "npm Token",

@@ -1,0 +1,15 @@
+diff --git a/records.json b/records.json
+index 3581df1..8cfb760 100644
+--- a/records.json
++++ b/records.json
+@@ -91,6 +91,10 @@
+     "easyassets": [
+       "ns1.vercel-dns.com",
+       "ns2.vercel-dns.com"
++    ],
++    "news-portfolio": [
++      "ns1.vercel-dns.com",
++      "ns2.vercel-dns.com"
+     ]
+   },
+   "reserved": [

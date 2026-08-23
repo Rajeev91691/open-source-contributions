@@ -1,0 +1,45 @@
+diff --git a/peek/peek/pack.py b/peek/peek/pack.py
+index a9d3ef8..c116ca8 100644
+--- a/peek/peek/pack.py
++++ b/peek/peek/pack.py
+@@ -785,8 +785,8 @@ def build_pack(
+                     lines.append(f"# diff: {diff!r}")
+             lines.append("# tip: pipe to clipboard `peek --pack --clip` or `pbcopy`")
+             lines.append("")
+-            lines.append("| # | File | LOC | Tokens | Size |")
+-            lines.append("|---|------|-----|--------|------|")
++            lines.append("| # | File | LOC | Tokens | % of budget | Size |")
++            lines.append("|---|------|-----|--------|-------------|------|")
+             for idx, p in enumerate(included, 1):
+                 try:
+                     rel = p.relative_to(scan_result.root).as_posix()
+@@ -820,9 +820,12 @@ def build_pack(
+                 except Exception:
+                     pass
+                 toks = per_file_tokens[idx - 1] if idx - 1 < len(per_file_tokens) else "?"
++                pct_str = "?"
++                if isinstance(toks, (int, float)) and budget:
++                    pct_str = f"{(toks / budget * 100):.1f}%"
+                 # Escape pipe in rel
+                 rel_esc = rel.replace("|", "\\|")
+-                lines.append(f"| {idx} | {rel_esc} | {loc_str} | {toks} | {size_str} |")
++                lines.append(f"| {idx} | {rel_esc} | {loc_str} | {toks} | {pct_str} | {size_str} |")
+             lines.append("")
+             # Summary
+             try:
+diff --git a/peek/tests/test_pack_v3.py b/peek/tests/test_pack_v3.py
+index 73a0dc4..5e7ce23 100644
+--- a/peek/tests/test_pack_v3.py
++++ b/peek/tests/test_pack_v3.py
+@@ -77,9 +77,8 @@ def test_pack_dry_run(tmp_path):
+     ar = analyze(sr)
+     out, files, toks = build_pack(sr, ar, dry_run=True)
+     assert toks > 0
+-    # dry-run should produce table-like output, not normal pack with FILE markers? but should contain File/Tokens or dry-run keyword
+-    assert "a.py" in out or "b.py" in out
+-    assert toks > 0
++    assert "% of budget" in out
++    assert "% used" in out
+     # dry-run CLI
+     from typer.testing import CliRunner
+     from peek.cli import app

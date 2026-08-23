@@ -1,0 +1,78 @@
+diff --git a/todo.py b/todo.py
+index f452864..28300be 100644
+--- a/todo.py
++++ b/todo.py
+@@ -7,6 +7,7 @@
+     python todo.py list
+     python todo.py done 1
+     python todo.py remove 1
++    python todo.py clear
+ """
+ 
+ import json
+@@ -19,8 +20,11 @@
+ def load_tasks():
+     if not os.path.exists(DATA_FILE):
+         return []
+-    with open(DATA_FILE, "r") as f:
+-        return json.load(f)
++    try:
++        with open(DATA_FILE, "r") as f:
++            return json.load(f)
++    except json.JSONDecodeError:
++        return []
+ 
+ 
+ def save_tasks(tasks):
+@@ -29,12 +33,14 @@ def save_tasks(tasks):
+ 
+ 
+ def add_task(description):
+-    # NOTE: no validation yet on empty/whitespace-only descriptions.
+-    # See open issue: "Add input validation to the add command".
++    cleaned_description = description.strip()
++    if not cleaned_description:
++        print("Error: Task description cannot be empty.")
++        return
+     tasks = load_tasks()
+-    tasks.append({"description": description, "done": False})
++    tasks.append({"description": cleaned_description, "done": False})
+     save_tasks(tasks)
+-    print(f"Added task: {description}")
++    print(f"Added task: {cleaned_description}")
+ 
+ 
+ def list_tasks():
+@@ -69,6 +75,11 @@ def remove_task(index):
+     print(f"Removed task: {removed['description']}")
+ 
+ 
++def clear_tasks():
++    save_tasks([])
++    print("Cleared all tasks.")
++
++
+ def main():
+     if len(sys.argv) < 2:
+         print(__doc__)
+@@ -81,9 +92,19 @@ def main():
+     elif command == "list":
+         list_tasks()
+     elif command == "done" and len(sys.argv) == 3:
+-        complete_task(int(sys.argv[2]))
++        try:
++            task_idx = int(sys.argv[2])
++            complete_task(task_idx)
++        except ValueError:
++            print("Error: Task number must be a valid integer.")
+     elif command == "remove" and len(sys.argv) == 3:
+-        remove_task(int(sys.argv[2]))
++        try:
++            task_idx = int(sys.argv[2])
++            remove_task(task_idx)
++        except ValueError:
++            print("Error: Task number must be a valid integer.")
++    elif command == "clear":
++        clear_tasks()
+     else:
+         print(__doc__)

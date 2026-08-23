@@ -1,0 +1,280 @@
+diff --git a/myModule/azure_scanner.py b/myModule/azure_scanner.py
+index 993c7fd..921320c 100644
+--- a/myModule/azure_scanner.py
++++ b/myModule/azure_scanner.py
+@@ -71,11 +71,80 @@ def scan_unassigned_public_ips(self):
+                 
+         return orphaned_ips
+ 
++    def scan_unattached_nics(self, network_client=None):
++        """Discovers Network Interfaces where virtual_machine is None."""
++        print("🔍 Scanning Azure Network API for unattached Network Interfaces...")
++        orphaned_nics = []
++        client = network_client or self.network_client
++        
++        nics = client.network_interfaces.list_all()
++        for nic in nics:
++            if nic.virtual_machine is None:
++                resource_group = nic.id.split("/")[4] if "/" in nic.id else "Unknown"
++                orphaned_nics.append({
++                    "resource_id": nic.id,
++                    "name": nic.name,
++                    "type": "NetworkInterface",
++                    "resource_group": resource_group,
++                    "location": nic.location,
++                    "status": "Unattached",
++                    "estimated_monthly_cost_usd": 0.0
++                })
++        return orphaned_nics
++
++    def scan_unassociated_nsgs(self, network_client=None):
++        """Discovers Network Security Groups detached from all Subnets and NICs."""
++        print("🔍 Scanning Azure Network API for unassociated Network Security Groups...")
++        orphaned_nsgs = []
++        client = network_client or self.network_client
++        
++        nsgs = client.network_security_groups.list_all()
++        for nsg in nsgs:
++            subnets = nsg.subnets if nsg.subnets else []
++            network_interfaces = nsg.network_interfaces if nsg.network_interfaces else []
++            if len(subnets) == 0 and len(network_interfaces) == 0:
++                resource_group = nsg.id.split("/")[4] if "/" in nsg.id else "Unknown"
++                orphaned_nsgs.append({
++                    "resource_id": nsg.id,
++                    "name": nsg.name,
++                    "type": "NetworkSecurityGroup",
++                    "resource_group": resource_group,
++                    "location": nsg.location,
++                    "status": "Unassociated",
++                    "estimated_monthly_cost_usd": 0.0
++                })
++        return orphaned_nsgs
++
++    def scan_unlinked_route_tables(self, network_client=None):
++        """Discovers Route Tables not linked to any active Subnet."""
++        print("🔍 Scanning Azure Network API for unlinked Route Tables...")
++        orphaned_route_tables = []
++        client = network_client or self.network_client
++        
++        route_tables = client.route_tables.list_all()
++        for rt in route_tables:
++            subnets = rt.subnets if rt.subnets else []
++            if len(subnets) == 0:
++                resource_group = rt.id.split("/")[4] if "/" in rt.id else "Unknown"
++                orphaned_route_tables.append({
++                    "resource_id": rt.id,
++                    "name": rt.name,
++                    "type": "RouteTable",
++                    "resource_group": resource_group,
++                    "location": rt.location,
++                    "status": "Unlinked",
++                    "estimated_monthly_cost_usd": 0.0
++                })
++        return orphaned_route_tables
++
+     def scan_all(self):
+         """Executes a full scan across all supported resource types."""
+         disks = self.scan_unattached_disks()
+         ips = self.scan_unassigned_public_ips()
+-        return disks + ips
++        nics = self.scan_unattached_nics()
++        nsgs = self.scan_unassociated_nsgs()
++        route_tables = self.scan_unlinked_route_tables()
++        return disks + ips + nics + nsgs + route_tables
+ 
+ if __name__ == "__main__":
+     # Helper to automatically retrieve Subscription ID from active Azure CLI session
+diff --git a/myModule/reporter.py b/myModule/reporter.py
+index 399ca23..c04c689 100644
+--- a/myModule/reporter.py
++++ b/myModule/reporter.py
+@@ -31,6 +31,12 @@ def log_action(self, tool_name: str, args: dict, result: dict, status: str):
+                 self.total_savings_usd += 1.60  # Default benchmark cost for test disks
+             elif res_type == "public_ip":
+                 self.total_savings_usd += 3.60  # Default benchmark cost for unassigned IPs
++            elif res_type == "nic":
++                self.total_savings_usd += 0.00  # NICs do not have standalone direct costs
++            elif res_type == "nsg":
++                self.total_savings_usd += 0.00  # NSGs do not have standalone direct costs
++            elif res_type == "route_table":
++                self.total_savings_usd += 0.00  # Route tables do not have standalone direct costs
+ 
+     def export_reports(self, subscription_id: str, mode: str):
+         """Generates both JSON and Markdown report artifacts."""
+@@ -52,11 +58,20 @@ def export_reports(self, subscription_id: str, mode: str):
+                 res_type = item.get("type")
+                 est_cost = item.get("estimated_monthly_cost_usd", 0.0)
+                 
++                if res_type == "NetworkInterface":
++                    reasoning = f"The unattached network interface '{res_name}' poses a security and hygiene risk."
++                elif res_type == "NetworkSecurityGroup":
++                    reasoning = f"The unassociated network security group '{res_name}' is detached from all subnets and interfaces."
++                elif res_type == "RouteTable":
++                    reasoning = f"The unlinked route table '{res_name}' is not associated with any subnets."
++                else:
++                    reasoning = f"The unattached/unassigned {res_type} poses a cost risk."
++                
+                 live_findings.append({
+                     "resource_name": res_name,
+                     "risk_level": "LOW",
+                     "recommended_action": "TAG_FOR_DELETION",
+-                    "reasoning": f"The unattached/unassigned {res_type} poses a cost risk.",
++                    "reasoning": reasoning,
+                     "estimated_savings_usd": est_cost,
+                     "dry_run_executed": dry_run
+                 })
+diff --git a/tests/test_azure_scanner.py b/tests/test_azure_scanner.py
+new file mode 100644
+index 0000000..ce4122c
+--- /dev/null
++++ b/tests/test_azure_scanner.py
+@@ -0,0 +1,149 @@
++import unittest
++from unittest.mock import MagicMock, patch
++from myModule.azure_scanner import AzureResourceScanner
++
++class TestAzureResourceScanner(unittest.TestCase):
++    @patch('myModule.azure_scanner.DefaultAzureCredential')
++    @patch('myModule.azure_scanner.ComputeManagementClient')
++    @patch('myModule.azure_scanner.NetworkManagementClient')
++    def setUp(self, mock_network_client_class, mock_compute_client_class, mock_credential_class):
++        self.subscription_id = "test-sub-1234"
++        self.scanner = AzureResourceScanner(self.subscription_id)
++        
++        # Keep references to the mock clients
++        self.mock_compute_client = self.scanner.compute_client
++        self.mock_network_client = self.scanner.network_client
++
++    def test_scan_unattached_disks(self):
++        # Setup mock disk data
++        mock_disk_attached = MagicMock()
++        mock_disk_attached.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk1"
++        mock_disk_attached.name = "disk1"
++        mock_disk_attached.managed_by = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm1"
++        mock_disk_attached.disk_size_gb = 128
++        mock_disk_attached.location = "eastus"
++
++        mock_disk_unattached = MagicMock()
++        mock_disk_unattached.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk2"
++        mock_disk_unattached.name = "disk2"
++        mock_disk_unattached.managed_by = None
++        mock_disk_unattached.disk_size_gb = 32
++        mock_disk_unattached.location = "eastus"
++
++        self.mock_compute_client.disks.list.return_value = [mock_disk_attached, mock_disk_unattached]
++
++        results = self.scanner.scan_unattached_disks()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "disk2")
++        self.assertEqual(results[0]["status"], "Unattached")
++        self.assertEqual(results[0]["estimated_monthly_cost_usd"], 1.60)
++
++    def test_scan_unassigned_public_ips(self):
++        # Setup mock public ip data
++        mock_ip_assigned = MagicMock()
++        mock_ip_assigned.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip1"
++        mock_ip_assigned.name = "ip1"
++        mock_ip_assigned.ip_configuration = MagicMock()
++        mock_ip_assigned.ip_address = "1.2.3.4"
++        mock_ip_assigned.location = "eastus"
++
++        mock_ip_unassigned = MagicMock()
++        mock_ip_unassigned.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip2"
++        mock_ip_unassigned.name = "ip2"
++        mock_ip_unassigned.ip_configuration = None
++        mock_ip_unassigned.ip_address = "5.6.7.8"
++        mock_ip_unassigned.location = "eastus"
++
++        self.mock_network_client.public_ip_addresses.list_all.return_value = [mock_ip_assigned, mock_ip_unassigned]
++
++        results = self.scanner.scan_unassigned_public_ips()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "ip2")
++        self.assertEqual(results[0]["status"], "Unassociated")
++        self.assertEqual(results[0]["ip_address"], "5.6.7.8")
++
++    def test_scan_unattached_nics(self):
++        mock_nic_attached = MagicMock()
++        mock_nic_attached.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/nic1"
++        mock_nic_attached.name = "nic1"
++        mock_nic_attached.virtual_machine = MagicMock()
++        mock_nic_attached.location = "eastus"
++
++        mock_nic_unattached = MagicMock()
++        mock_nic_unattached.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/nic2"
++        mock_nic_unattached.name = "nic2"
++        mock_nic_unattached.virtual_machine = None
++        mock_nic_unattached.location = "eastus"
++
++        self.mock_network_client.network_interfaces.list_all.return_value = [mock_nic_attached, mock_nic_unattached]
++
++        results = self.scanner.scan_unattached_nics()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "nic2")
++        self.assertEqual(results[0]["status"], "Unattached")
++        self.assertEqual(results[0]["type"], "NetworkInterface")
++        self.assertEqual(results[0]["estimated_monthly_cost_usd"], 0.0)
++
++    def test_scan_unassociated_nsgs(self):
++        mock_nsg_associated = MagicMock()
++        mock_nsg_associated.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkSecurityGroups/nsg1"
++        mock_nsg_associated.name = "nsg1"
++        mock_nsg_associated.subnets = [MagicMock()]
++        mock_nsg_associated.network_interfaces = []
++        mock_nsg_associated.location = "eastus"
++
++        mock_nsg_unassociated = MagicMock()
++        mock_nsg_unassociated.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkSecurityGroups/nsg2"
++        mock_nsg_unassociated.name = "nsg2"
++        mock_nsg_unassociated.subnets = []
++        mock_nsg_unassociated.network_interfaces = []
++        mock_nsg_unassociated.location = "eastus"
++
++        self.mock_network_client.network_security_groups.list_all.return_value = [mock_nsg_associated, mock_nsg_unassociated]
++
++        results = self.scanner.scan_unassociated_nsgs()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "nsg2")
++        self.assertEqual(results[0]["status"], "Unassociated")
++        self.assertEqual(results[0]["type"], "NetworkSecurityGroup")
++        self.assertEqual(results[0]["estimated_monthly_cost_usd"], 0.0)
++
++    def test_scan_unlinked_route_tables(self):
++        mock_rt_linked = MagicMock()
++        mock_rt_linked.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/routeTables/rt1"
++        mock_rt_linked.name = "rt1"
++        mock_rt_linked.subnets = [MagicMock()]
++        mock_rt_linked.location = "eastus"
++
++        mock_rt_unlinked = MagicMock()
++        mock_rt_unlinked.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/routeTables/rt2"
++        mock_rt_unlinked.name = "rt2"
++        mock_rt_unlinked.subnets = []
++        mock_rt_unlinked.location = "eastus"
++
++        self.mock_network_client.route_tables.list_all.return_value = [mock_rt_linked, mock_rt_unlinked]
++
++        results = self.scanner.scan_unlinked_route_tables()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "rt2")
++        self.assertEqual(results[0]["status"], "Unlinked")
++        self.assertEqual(results[0]["type"], "RouteTable")
++        self.assertEqual(results[0]["estimated_monthly_cost_usd"], 0.0)
++
++    def test_scan_all(self):
++        # Mock all individual list methods
++        self.mock_compute_client.disks.list.return_value = []
++        self.mock_network_client.public_ip_addresses.list_all.return_value = []
++        mock_nic = MagicMock(id="/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/nic1", virtual_machine=None, location="eastus")
++        mock_nic.name = "nic1"
++        self.mock_network_client.network_interfaces.list_all.return_value = [mock_nic]
++        self.mock_network_client.network_security_groups.list_all.return_value = []
++        self.mock_network_client.route_tables.list_all.return_value = []
++
++        results = self.scanner.scan_all()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["type"], "NetworkInterface")
++        self.assertEqual(results[0]["name"], "nic1")
++
++if __name__ == "__main__":
++    unittest.main()

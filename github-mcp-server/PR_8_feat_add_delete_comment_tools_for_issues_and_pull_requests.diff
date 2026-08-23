@@ -1,0 +1,334 @@
+diff --git a/pkg/github/issues.go b/pkg/github/issues.go
+index 27dbdf58b1..73a9edd6a3 100644
+--- a/pkg/github/issues.go
++++ b/pkg/github/issues.go
+@@ -220,6 +220,60 @@ func UpdateIssueComment(getClient GetClientFn, t translations.TranslationHelperF
+ 		}
+ }
+ 
++// DeleteIssueComment creates a tool to delete a comment on an issue.
++func DeleteIssueComment(getClient GetClientFn, t translations.TranslationHelperFunc) (tool mcp.Tool, handler server.ToolHandlerFunc) {
++	return mcp.NewTool("delete_issue_comment",
++			mcp.WithDescription(t("TOOL_DELETE_ISSUE_COMMENT_DESCRIPTION", "Delete a comment on an issue")),
++			mcp.WithString("owner",
++				mcp.Required(),
++				mcp.Description("Repository owner"),
++			),
++			mcp.WithString("repo",
++				mcp.Required(),
++				mcp.Description("Repository name"),
++			),
++			mcp.WithNumber("commentId",
++				mcp.Required(),
++				mcp.Description("Comment ID to delete"),
++			),
++		),
++		func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
++			owner, err := requiredParam[string](request, "owner")
++			if err != nil {
++				return mcp.NewToolResultError(err.Error()), nil
++			}
++			repo, err := requiredParam[string](request, "repo")
++			if err != nil {
++				return mcp.NewToolResultError(err.Error()), nil
++			}
++			commentID, err := RequiredInt(request, "commentId")
++			if err != nil {
++				return mcp.NewToolResultError(err.Error()), nil
++			}
++
++			client, err := getClient(ctx)
++			if err != nil {
++				return nil, fmt.Errorf("failed to get GitHub client: %w", err)
++			}
++			resp, err := client.Issues.DeleteComment(ctx, owner, repo, int64(commentID))
++			if err != nil {
++				return nil, fmt.Errorf("failed to delete issue comment: %w", err)
++			}
++			defer func() { _ = resp.Body.Close() }()
++
++			if resp.StatusCode != http.StatusNoContent {
++				body, err := io.ReadAll(resp.Body)
++				if err != nil {
++					return nil, fmt.Errorf("failed to read response body: %w", err)
++				}
++				return mcp.NewToolResultError(fmt.Sprintf("failed to delete issue comment: %s", string(body))), nil
++			}
++
++			return mcp.NewToolResultText("Comment deleted successfully"), nil
++		}
++}
++
++
+ // SearchIssues creates a tool to search for issues and pull requests.
+ func SearchIssues(getClient GetClientFn, t translations.TranslationHelperFunc) (tool mcp.Tool, handler server.ToolHandlerFunc) {
+ 	return mcp.NewTool("search_issues",
+diff --git a/pkg/github/issues_test.go b/pkg/github/issues_test.go
+index 8acbb473c3..8a6f4e655c 100644
+--- a/pkg/github/issues_test.go
++++ b/pkg/github/issues_test.go
+@@ -1266,3 +1266,87 @@ func Test_UpdateIssueComment(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func Test_DeleteIssueComment(t *testing.T) {
++	// Verify tool definition once
++	mockClient := github.NewClient(nil)
++	tool, _ := DeleteIssueComment(stubGetClientFn(mockClient), translations.NullTranslationHelper)
++
++	assert.Equal(t, "delete_issue_comment", tool.Name)
++	assert.NotEmpty(t, tool.Description)
++	assert.Contains(t, tool.InputSchema.Properties, "owner")
++	assert.Contains(t, tool.InputSchema.Properties, "repo")
++	assert.Contains(t, tool.InputSchema.Properties, "commentId")
++	assert.ElementsMatch(t, tool.InputSchema.Required, []string{"owner", "repo", "commentId"})
++
++	tests := []struct {
++		name           string
++		mockedClient   *http.Client
++		requestArgs    map[string]interface{}
++		expectError    bool
++		expectedResult string
++		expectedErrMsg string
++	}{
++		{
++			name: "successful comment deletion",
++			mockedClient: mock.NewMockedHTTPClient(
++				mock.WithRequestMatch(
++					mock.DeleteReposIssuesCommentsByOwnerByRepoByCommentId,
++					nil,
++				),
++			),
++			requestArgs: map[string]interface{}{
++				"owner":     "owner",
++				"repo":      "repo",
++				"commentId": float64(123),
++			},
++			expectError:    false,
++			expectedResult: "Comment deleted successfully",
++		},
++		{
++			name: "comment deletion fails - not found",
++			mockedClient: mock.NewMockedHTTPClient(
++				mock.WithRequestMatchHandler(
++					mock.DeleteReposIssuesCommentsByOwnerByRepoByCommentId,
++					http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++						w.WriteHeader(http.StatusNotFound)
++						w.Header().Set("Content-Type", "application/json")
++						_, _ = w.Write([]byte(`{"message": "Comment not found"}`))
++					}),
++				),
++			),
++			requestArgs: map[string]interface{}{
++				"owner":     "owner",
++				"repo":      "repo",
++				"commentId": float64(999),
++			},
++			expectError:    true,
++			expectedErrMsg: "failed to delete issue comment",
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			client := github.NewClient(tc.mockedClient)
++			_, handler := DeleteIssueComment(stubGetClientFn(client), translations.NullTranslationHelper)
++
++			request := createMCPRequest(tc.requestArgs)
++
++			result, err := handler(context.Background(), request)
++
++			if tc.expectError {
++				require.Error(t, err)
++				assert.Contains(t, err.Error(), tc.expectedErrMsg)
++				return
++			}
++
++			require.NoError(t, err)
++			assert.NotNil(t, result)
++			require.Len(t, result.Content, 1)
++
++			textContent := getTextResult(t, result)
++			assert.Equal(t, tc.expectedResult, textContent.Text)
++		})
++	}
++}
++
+diff --git a/pkg/github/pullrequests.go b/pkg/github/pullrequests.go
+index 6950f31f88..763098cc50 100644
+--- a/pkg/github/pullrequests.go
++++ b/pkg/github/pullrequests.go
+@@ -1202,6 +1202,60 @@ func UpdatePullRequestComment(getClient GetClientFn, t translations.TranslationH
+ 		}
+ }
+ 
++// DeletePullRequestComment creates a tool to delete a review comment on a pull request.
++func DeletePullRequestComment(getClient GetClientFn, t translations.TranslationHelperFunc) (tool mcp.Tool, handler server.ToolHandlerFunc) {
++	return mcp.NewTool("delete_pull_request_comment",
++			mcp.WithDescription(t("TOOL_DELETE_PULL_REQUEST_COMMENT_DESCRIPTION", "Delete a review comment on a pull request")),
++			mcp.WithString("owner",
++				mcp.Required(),
++				mcp.Description("Repository owner"),
++			),
++			mcp.WithString("repo",
++				mcp.Required(),
++				mcp.Description("Repository name"),
++			),
++			mcp.WithNumber("commentId",
++				mcp.Required(),
++				mcp.Description("Comment ID to delete"),
++			),
++		),
++		func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
++			owner, err := requiredParam[string](request, "owner")
++			if err != nil {
++				return mcp.NewToolResultError(err.Error()), nil
++			}
++			repo, err := requiredParam[string](request, "repo")
++			if err != nil {
++				return mcp.NewToolResultError(err.Error()), nil
++			}
++			commentID, err := RequiredInt(request, "commentId")
++			if err != nil {
++				return mcp.NewToolResultError(err.Error()), nil
++			}
++
++			client, err := getClient(ctx)
++			if err != nil {
++				return nil, fmt.Errorf("failed to get GitHub client: %w", err)
++			}
++			resp, err := client.PullRequests.DeleteComment(ctx, owner, repo, int64(commentID))
++			if err != nil {
++				return nil, fmt.Errorf("failed to delete pull request comment: %w", err)
++			}
++			defer func() { _ = resp.Body.Close() }()
++
++			if resp.StatusCode != http.StatusNoContent {
++				body, err := io.ReadAll(resp.Body)
++				if err != nil {
++					return nil, fmt.Errorf("failed to read response body: %w", err)
++				}
++				return mcp.NewToolResultError(fmt.Sprintf("failed to delete pull request comment: %s", string(body))), nil
++			}
++
++			return mcp.NewToolResultText("Comment deleted successfully"), nil
++		}
++}
++
++
+ // CreatePullRequest creates a tool to create a new pull request.
+ func CreatePullRequest(getClient GetClientFn, t translations.TranslationHelperFunc) (tool mcp.Tool, handler server.ToolHandlerFunc) {
+ 	return mcp.NewTool("create_pull_request",
+diff --git a/pkg/github/pullrequests_test.go b/pkg/github/pullrequests_test.go
+index 2a45b32ade..cae5cea64f 100644
+--- a/pkg/github/pullrequests_test.go
++++ b/pkg/github/pullrequests_test.go
+@@ -2052,3 +2052,87 @@ func Test_UpdatePullRequestComment(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func Test_DeletePullRequestComment(t *testing.T) {
++	// Verify tool definition once
++	mockClient := github.NewClient(nil)
++	tool, _ := DeletePullRequestComment(stubGetClientFn(mockClient), translations.NullTranslationHelper)
++
++	assert.Equal(t, "delete_pull_request_comment", tool.Name)
++	assert.NotEmpty(t, tool.Description)
++	assert.Contains(t, tool.InputSchema.Properties, "owner")
++	assert.Contains(t, tool.InputSchema.Properties, "repo")
++	assert.Contains(t, tool.InputSchema.Properties, "commentId")
++	assert.ElementsMatch(t, tool.InputSchema.Required, []string{"owner", "repo", "commentId"})
++
++	tests := []struct {
++		name           string
++		mockedClient   *http.Client
++		requestArgs    map[string]interface{}
++		expectError    bool
++		expectedResult string
++		expectedErrMsg string
++	}{
++		{
++			name: "successful comment deletion",
++			mockedClient: mock.NewMockedHTTPClient(
++				mock.WithRequestMatch(
++					mock.DeleteReposPullsCommentsByOwnerByRepoByCommentId,
++					nil,
++				),
++			),
++			requestArgs: map[string]interface{}{
++				"owner":     "owner",
++				"repo":      "repo",
++				"commentId": float64(456),
++			},
++			expectError:    false,
++			expectedResult: "Comment deleted successfully",
++		},
++		{
++			name: "comment deletion fails - not found",
++			mockedClient: mock.NewMockedHTTPClient(
++				mock.WithRequestMatchHandler(
++					mock.DeleteReposPullsCommentsByOwnerByRepoByCommentId,
++					http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++						w.WriteHeader(http.StatusNotFound)
++						w.Header().Set("Content-Type", "application/json")
++						_, _ = w.Write([]byte(`{"message": "Comment not found"}`))
++					}),
++				),
++			),
++			requestArgs: map[string]interface{}{
++				"owner":     "owner",
++				"repo":      "repo",
++				"commentId": float64(999),
++			},
++			expectError:    true,
++			expectedErrMsg: "failed to delete pull request comment",
++		},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			client := github.NewClient(tc.mockedClient)
++			_, handler := DeletePullRequestComment(stubGetClientFn(client), translations.NullTranslationHelper)
++
++			request := createMCPRequest(tc.requestArgs)
++
++			result, err := handler(context.Background(), request)
++
++			if tc.expectError {
++				require.Error(t, err)
++				assert.Contains(t, err.Error(), tc.expectedErrMsg)
++				return
++			}
++
++			require.NoError(t, err)
++			assert.NotNil(t, result)
++			require.Len(t, result.Content, 1)
++
++			textContent := getTextResult(t, result)
++			assert.Equal(t, tc.expectedResult, textContent.Text)
++		})
++	}
++}
++
+diff --git a/pkg/github/tools.go b/pkg/github/tools.go
+index 11fcd14a8a..e2e4472f4e 100644
+--- a/pkg/github/tools.go
++++ b/pkg/github/tools.go
+@@ -50,6 +50,7 @@ func InitToolsets(passedToolsets []string, readOnly bool, getClient GetClientFn,
+ 			toolsets.NewServerTool(AddIssueComment(getClient, t)),
+ 			toolsets.NewServerTool(UpdateIssue(getClient, t)),
+ 			toolsets.NewServerTool(UpdateIssueComment(getClient, t)),
++			toolsets.NewServerTool(DeleteIssueComment(getClient, t)),
+ 		)
+ 	users := toolsets.NewToolset("users", "GitHub User related tools").
+ 		AddReadTools(
+@@ -72,6 +73,7 @@ func InitToolsets(passedToolsets []string, readOnly bool, getClient GetClientFn,
+ 			toolsets.NewServerTool(UpdatePullRequest(getClient, t)),
+ 			toolsets.NewServerTool(AddPullRequestReviewComment(getClient, t)),
+ 			toolsets.NewServerTool(UpdatePullRequestComment(getClient, t)),
++			toolsets.NewServerTool(DeletePullRequestComment(getClient, t)),
+ 		)
+ 	codeSecurity := toolsets.NewToolset("code_security", "Code security related tools, such as GitHub Code Scanning").
+ 		AddReadTools(

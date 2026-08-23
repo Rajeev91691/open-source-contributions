@@ -1,0 +1,93 @@
+diff --git a/src/mmu_cli/mcp_server.py b/src/mmu_cli/mcp_server.py
+index 0ff0f1b..564952c 100644
+--- a/src/mmu_cli/mcp_server.py
++++ b/src/mmu_cli/mcp_server.py
+@@ -71,13 +71,24 @@ def list_blueprints(root: Path | None = None) -> list[dict[str, str]]:
+ 
+ def get_blueprint(name: str, root: Path | None = None) -> dict[str, str]:
+     repo = _resolve_repo_root(root)
++    matches = []
+     for path in _list_blueprint_files(repo):
+         if path.stem == name or path.stem.split("-", 1)[-1] == name:
+-            return {
+-                "name": path.stem,
+-                "path": path.relative_to(repo).as_posix(),
+-                "content": path.read_text(encoding="utf-8"),
+-            }
++            matches.append(path)
++
++    if len(matches) > 1:
++        stems = [p.name for p in matches]
++        raise ValueError(
++            f"Multiple blueprints matched '{name}': {', '.join(stems)}. "
++            "Please specify the exact name."
++        )
++    elif len(matches) == 1:
++        path = matches[0]
++        return {
++            "name": path.stem,
++            "path": path.relative_to(repo).as_posix(),
++            "content": path.read_text(encoding="utf-8"),
++        }
+     raise ValueError(f"Blueprint not found: {name}")
+ 
+ 
+diff --git a/tests/test_cli_unittest.py b/tests/test_cli_unittest.py
+index da995ae..57c6fea 100644
+--- a/tests/test_cli_unittest.py
++++ b/tests/test_cli_unittest.py
+@@ -66,6 +66,7 @@ def test_init_respects_existing_files_without_force(self) -> None:
+         self.assertIn("README.md", result.get("skipped", []))
+         self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "custom-readme\n")
+ 
++    @unittest.skipIf(sys.platform == "win32", "bash script execution is not supported on Windows")
+     def test_snapshot_command_runs_local_script(self) -> None:
+         script = self.root / "snapshot"
+         script.write_text(
+diff --git a/tests/test_mcp_server.py b/tests/test_mcp_server.py
+index 0b96fce..9eb987f 100644
+--- a/tests/test_mcp_server.py
++++ b/tests/test_mcp_server.py
+@@ -30,6 +30,16 @@ def test_get_blueprint_industry(self):
+         self.assertEqual(result["name"], "ai-product")
+         self.assertTrue(len(result["content"]) > 0)
+ 
++    @mock.patch("mmu_cli.mcp_server._list_blueprint_files")
++    def test_get_blueprint_collision_raises(self, mock_list):
++        mock_list.return_value = [
++            Path("/mock/01-billing.md"),
++            Path("/mock/02-billing.md"),
++        ]
++        with self.assertRaises(ValueError) as ctx:
++            mcp_server.get_blueprint("billing", REPO_ROOT)
++        self.assertIn("Multiple blueprints matched 'billing'", str(ctx.exception))
++
+     def test_get_blueprint_unknown_raises(self):
+         with self.assertRaises(ValueError):
+             mcp_server.get_blueprint("does-not-exist", REPO_ROOT)
+@@ -94,9 +104,10 @@ def test_validate_idea_unavailable_without_extra(self):
+         self.assertIn("[validate]", result["note"])
+ 
+     def test_resolve_repo_root_raises_when_explicit_root_invalid(self):
++        path = Path("/nonexistent/path")
+         with self.assertRaises(FileNotFoundError) as ctx:
+-            mcp_server._resolve_repo_root(Path("/nonexistent/path"))
+-        self.assertIn("/nonexistent/path", str(ctx.exception))
++            mcp_server._resolve_repo_root(path)
++        self.assertIn(str(path), str(ctx.exception))
+ 
+     def test_resolve_repo_root_uses_package_fallback_when_none(self):
+         resolved = mcp_server._resolve_repo_root(None)
+@@ -107,9 +118,10 @@ def test_build_server_fails_fast_on_invalid_root(self):
+             import mcp.server.fastmcp  # noqa: F401
+         except ImportError:
+             self.skipTest("mcp SDK not installed (install via [mcp] extra)")
++        path = Path("/nonexistent/mmu/root")
+         with self.assertRaises(FileNotFoundError) as ctx:
+-            mcp_server.build_server(Path("/nonexistent/mmu/root"))
+-        self.assertIn("/nonexistent/mmu/root", str(ctx.exception))
++            mcp_server.build_server(path)
++        self.assertIn(str(path), str(ctx.exception))
+ 
+ 
+ if __name__ == "__main__":

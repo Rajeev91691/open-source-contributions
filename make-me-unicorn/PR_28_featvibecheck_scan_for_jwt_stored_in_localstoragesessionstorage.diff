@@ -1,0 +1,174 @@
+diff --git a/README.es.md b/README.es.md
+index ebadced..6e32562 100644
+--- a/README.es.md
++++ b/README.es.md
+@@ -182,7 +182,7 @@ El 45% del código generado por IA se publica con vulnerabilidades. Un comando e
+ mmu vibecheck
+ ```
+ 
+-Comprueba: secretos hardcodeados · `.env` sin gitignore · verificación de firma + idempotencia de webhooks · flujo de password reset · SQL con f-strings · rate limiting · CORS comodín · `DEBUG = True` · monitoreo de errores. Los hallazgos P0 salen con código distinto de cero, listo para CI.
++Comprueba: secretos hardcodeados · `.env` sin gitignore · verificación de firma + idempotencia de webhooks · flujo de password reset · SQL con f-strings · rate limiting · CORS comodín · `DEBUG = True` · monitoreo de errores · JWT en localStorage. Los hallazgos P0 salen con código distinto de cero, listo para CI.
+ 
+ ## Para Quién Es
+ 
+diff --git a/README.ja.md b/README.ja.md
+index 07a17c1..98701b1 100644
+--- a/README.ja.md
++++ b/README.ja.md
+@@ -182,7 +182,7 @@ AI 生成コードの 45% は脆弱性を抱えたままリリースされます
+ mmu vibecheck
+ ```
+ 
+-チェック内容：ハードコードされたシークレット · gitignore されていない `.env` · Webhook 署名検証 + 冪等性 · パスワードリセットフロー · f-string SQL · レートリミット · ワイルドカード CORS · `DEBUG = True` · エラーモニタリング。P0 検出時は non-zero exit なので、そのまま CI に組み込めます。
++チェック内容：ハードコードされたシークレット · gitignore されていない `.env` · Webhook 署名検証 + 冪等性 · パスワードリセットフロー · f-string SQL · レートリミット · ワイルドカード CORS · `DEBUG = True` · エラーモニタリング · localStorage の JWT。P0 検出時は non-zero exit なので、そのまま CI に組み込めます。
+ 
+ ## こんな人のためのツール
+ 
+diff --git a/README.ko.md b/README.ko.md
+index 90490f0..5025d57 100644
+--- a/README.ko.md
++++ b/README.ko.md
+@@ -182,7 +182,7 @@ AI가 생성한 코드의 45%는 취약점을 안고 출시됩니다. AI 어시
+ mmu vibecheck
+ ```
+ 
+-검사 항목: 하드코딩된 시크릿 · `.gitignore` 안 된 `.env` · 웹훅 서명 검증 + 멱등성 · 비밀번호 재설정 플로우 · f-string SQL · rate limiting · 와일드카드 CORS · `DEBUG = True` · 에러 모니터링. P0 발견 시 non-zero exit이므로 CI에 바로 연결됩니다.
++검사 항목: 하드코딩된 시크릿 · `.gitignore` 안 된 `.env` · 웹훅 서명 검증 + 멱등성 · 비밀번호 재설정 플로우 · f-string SQL · rate limiting · 와일드카드 CORS · `DEBUG = True` · 에러 모니터링 · localStorage의 JWT. P0 발견 시 non-zero exit이므로 CI에 바로 연결됩니다.
+ 
+ ## 이런 분들을 위해 만들었습니다
+ 
+diff --git a/README.md b/README.md
+index b427dd8..b0e12a4 100644
+--- a/README.md
++++ b/README.md
+@@ -183,7 +183,7 @@ Vibe check — what AI-generated code usually misses
+ Vibe check result: 3 launch-blocking issue(s), 1 warning(s)
+ ```
+ 
+-Checks: hardcoded secrets · unignored `.env` · webhook signature + idempotency · password reset flow · f-string SQL · rate limiting · wildcard CORS · `DEBUG = True` · error monitoring. P0 findings exit non-zero, so it drops straight into CI.
++Checks: hardcoded secrets · unignored `.env` · webhook signature + idempotency · password reset flow · f-string SQL · rate limiting · wildcard CORS · `DEBUG = True` · error monitoring · JWT in localStorage. P0 findings exit non-zero, so it drops straight into CI.
+ 
+ ## Personalize Your Checklist
+ 
+diff --git a/README.zh-CN.md b/README.zh-CN.md
+index 21c090e..99cf5f9 100644
+--- a/README.zh-CN.md
++++ b/README.zh-CN.md
+@@ -182,7 +182,7 @@ MMU 不是 linter，也不是文档站 —— 它是 **AI 编码会话与真正
+ mmu vibecheck
+ ```
+ 
+-检查项：硬编码密钥 · 未被 gitignore 的 `.env` · Webhook 签名验证 + 幂等性 · 密码重置流程 · f-string SQL · 限流 · 通配符 CORS · `DEBUG = True` · 错误监控。发现 P0 问题时以非零状态退出，可直接接入 CI。
++检查项：硬编码密钥 · 未被 gitignore 的 `.env` · Webhook 签名验证 + 幂等性 · 密码重置流程 · f-string SQL · 限流 · 通配符 CORS · `DEBUG = True` · 错误监控 · localStorage 中的 JWT。发现 P0 问题时以非零状态退出，可直接接入 CI。
+ 
+ ## 适用人群
+ 
+diff --git a/src/mmu_cli/vibecheck.py b/src/mmu_cli/vibecheck.py
+index f586a0d..997fece 100644
+--- a/src/mmu_cli/vibecheck.py
++++ b/src/mmu_cli/vibecheck.py
+@@ -62,6 +62,11 @@
+     "next.config", "rails", "sinatra", "gin-gonic", "fiber",
+ ]
+ 
++_JWT_LOCALSTORAGE_PATTERN = re.compile(
++    r"""(?:localStorage|sessionStorage)(?:\.setItem\(\s*['"`](?:jwt|token|access_token|id_token|auth_token|authToken)['"`]|\[\s*['"`](?:jwt|token|access_token|id_token|auth_token|authToken)['"`]\s*\]\s*=|\.(?:jwt|token|access_token|id_token|auth_token|authToken)\s*=)""",
++    re.IGNORECASE
++)
++
+ 
+ @dataclass
+ class Finding:
+@@ -289,6 +294,30 @@ def check_error_monitoring(root: Path, code_files: list[Path]) -> Finding:
+     )
+ 
+ 
++def check_jwt_localstorage(root: Path, code_files: list[Path]) -> Finding:
++    js_files = [
++        p for p in code_files
++        if p.suffix.lower() in {".js", ".jsx", ".ts", ".tsx"}
++    ]
++    if not js_files:
++        return Finding("jwt-localstorage", "P1", "skip", "no JS/TS frontend files detected")
++    offenders: list[str] = []
++    for path in js_files:
++        text = _read(path)
++        if _JWT_LOCALSTORAGE_PATTERN.search(text):
++            offenders.append(_rel(path, root))
++    if offenders:
++        return Finding(
++            check="jwt-localstorage",
++            severity="P1",
++            status="warn",
++            message=f"JWT or access token stored in localStorage/sessionStorage in {len(offenders)} file(s)",
++            hint="Tokens stored in localStorage/sessionStorage can be stolen via XSS. Use secure httpOnly cookies for session storage instead.",
++            files=sorted(set(offenders)),
++        )
++    return Finding("jwt-localstorage", "P1", "ok", "no JWT localStorage storage detected")
++
++
+ def run_vibecheck(root: Path) -> list[Finding]:
+     from mmu_cli.cli import doctor_skip_paths, gather_code_files
+ 
+@@ -305,6 +334,7 @@ def run_vibecheck(root: Path) -> list[Finding]:
+     findings.append(check_cors(root, code_files))
+     findings.append(check_debug_mode(root, code_files))
+     findings.append(check_error_monitoring(root, code_files))
++    findings.append(check_jwt_localstorage(root, code_files))
+     return findings
+ 
+ 
+diff --git a/tests/test_vibecheck.py b/tests/test_vibecheck.py
+index 0ea152d..65064bf 100644
+--- a/tests/test_vibecheck.py
++++ b/tests/test_vibecheck.py
+@@ -132,6 +132,49 @@ def test_monitoring_detected_from_requirements(self):
+             self.assertEqual(finding.status, "ok")
+ 
+ 
++class JwtLocalStorageTests(unittest.TestCase):
++    def test_flags_jwt_in_localstorage(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/auth.ts", 'localStorage.setItem("token", userToken);')
++            finding = vibecheck.check_jwt_localstorage(root, [root / "src/auth.ts"])
++            self.assertEqual(finding.status, "warn")
++            self.assertEqual(finding.check, "jwt-localstorage")
++            self.assertEqual(finding.files, ["src/auth.ts"])
++
++    def test_flags_jwt_in_sessionstorage_bracket(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/index.js", 'sessionStorage["jwt"] = "my_token";')
++            finding = vibecheck.check_jwt_localstorage(root, [root / "src/index.js"])
++            self.assertEqual(finding.status, "warn")
++            self.assertEqual(finding.check, "jwt-localstorage")
++            self.assertEqual(finding.files, ["src/index.js"])
++
++    def test_flags_jwt_in_localstorage_property(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/index.js", 'localStorage.authToken = "some_token";')
++            finding = vibecheck.check_jwt_localstorage(root, [root / "src/index.js"])
++            self.assertEqual(finding.status, "warn")
++            self.assertEqual(finding.check, "jwt-localstorage")
++            self.assertEqual(finding.files, ["src/index.js"])
++
++    def test_ok_when_no_token_stored(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/index.js", 'localStorage.setItem("theme", "dark");')
++            finding = vibecheck.check_jwt_localstorage(root, [root / "src/index.js"])
++            self.assertEqual(finding.status, "ok")
++
++    def test_skips_when_no_js_files(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/main.py", "pass")
++            finding = vibecheck.check_jwt_localstorage(root, [root / "src/main.py"])
++            self.assertEqual(finding.status, "skip")
++
++
+ class CommandTests(unittest.TestCase):
+     def test_command_vibecheck_exit_codes(self):
+         with tempfile.TemporaryDirectory() as tmp:

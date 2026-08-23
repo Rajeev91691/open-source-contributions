@@ -1,0 +1,162 @@
+diff --git a/src/mmu_cli/mcp_server.py b/src/mmu_cli/mcp_server.py
+index 0ff0f1b..564952c 100644
+--- a/src/mmu_cli/mcp_server.py
++++ b/src/mmu_cli/mcp_server.py
+@@ -71,13 +71,24 @@ def list_blueprints(root: Path | None = None) -> list[dict[str, str]]:
+ 
+ def get_blueprint(name: str, root: Path | None = None) -> dict[str, str]:
+     repo = _resolve_repo_root(root)
++    matches = []
+     for path in _list_blueprint_files(repo):
+         if path.stem == name or path.stem.split("-", 1)[-1] == name:
+-            return {
+-                "name": path.stem,
+-                "path": path.relative_to(repo).as_posix(),
+-                "content": path.read_text(encoding="utf-8"),
+-            }
++            matches.append(path)
++
++    if len(matches) > 1:
++        stems = [p.name for p in matches]
++        raise ValueError(
++            f"Multiple blueprints matched '{name}': {', '.join(stems)}. "
++            "Please specify the exact name."
++        )
++    elif len(matches) == 1:
++        path = matches[0]
++        return {
++            "name": path.stem,
++            "path": path.relative_to(repo).as_posix(),
++            "content": path.read_text(encoding="utf-8"),
++        }
+     raise ValueError(f"Blueprint not found: {name}")
+ 
+ 
+diff --git a/src/mmu_cli/vibecheck.py b/src/mmu_cli/vibecheck.py
+index f586a0d..e274af5 100644
+--- a/src/mmu_cli/vibecheck.py
++++ b/src/mmu_cli/vibecheck.py
+@@ -289,6 +289,29 @@ def check_error_monitoring(root: Path, code_files: list[Path]) -> Finding:
+     )
+ 
+ 
++def check_weak_crypto(root: Path, code_files: list[Path]) -> Finding:
++    """Discovers insecure hashing/cryptography algorithms (MD5, SHA1) in auth/encryption paths."""
++    pattern = re.compile(r"\b(?:md5|sha1)\b", re.IGNORECASE)
++    offenders = []
++    for path in code_files:
++        if path.suffix.lower() not in {".py", ".js", ".ts", ".jsx", ".tsx"}:
++            continue
++        text = _read(path)
++        if pattern.search(text) and ("hashlib" in text or "crypto" in text or "md5(" in text or "sha1(" in text):
++            offenders.append(_rel(path, root))
++
++    if offenders:
++        return Finding(
++            "weak-crypto",
++            "P1",
++            "warn",
++            f"weak cryptography (MD5/SHA1) detected in {len(offenders)} file(s)",
++            hint="MD5 and SHA-1 are cryptographically broken and vulnerable to collision attacks. Use bcrypt, argon2, or SHA-256/SHA-512 instead.",
++            files=offenders,
++        )
++    return Finding("weak-crypto", "P1", "ok", "no weak cryptography algorithms (MD5/SHA-1) detected")
++
++
+ def run_vibecheck(root: Path) -> list[Finding]:
+     from mmu_cli.cli import doctor_skip_paths, gather_code_files
+ 
+@@ -305,6 +328,7 @@ def run_vibecheck(root: Path) -> list[Finding]:
+     findings.append(check_cors(root, code_files))
+     findings.append(check_debug_mode(root, code_files))
+     findings.append(check_error_monitoring(root, code_files))
++    findings.append(check_weak_crypto(root, code_files))
+     return findings
+ 
+ 
+diff --git a/tests/test_cli_unittest.py b/tests/test_cli_unittest.py
+index da995ae..57c6fea 100644
+--- a/tests/test_cli_unittest.py
++++ b/tests/test_cli_unittest.py
+@@ -66,6 +66,7 @@ def test_init_respects_existing_files_without_force(self) -> None:
+         self.assertIn("README.md", result.get("skipped", []))
+         self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "custom-readme\n")
+ 
++    @unittest.skipIf(sys.platform == "win32", "bash script execution is not supported on Windows")
+     def test_snapshot_command_runs_local_script(self) -> None:
+         script = self.root / "snapshot"
+         script.write_text(
+diff --git a/tests/test_mcp_server.py b/tests/test_mcp_server.py
+index 0b96fce..9eb987f 100644
+--- a/tests/test_mcp_server.py
++++ b/tests/test_mcp_server.py
+@@ -30,6 +30,16 @@ def test_get_blueprint_industry(self):
+         self.assertEqual(result["name"], "ai-product")
+         self.assertTrue(len(result["content"]) > 0)
+ 
++    @mock.patch("mmu_cli.mcp_server._list_blueprint_files")
++    def test_get_blueprint_collision_raises(self, mock_list):
++        mock_list.return_value = [
++            Path("/mock/01-billing.md"),
++            Path("/mock/02-billing.md"),
++        ]
++        with self.assertRaises(ValueError) as ctx:
++            mcp_server.get_blueprint("billing", REPO_ROOT)
++        self.assertIn("Multiple blueprints matched 'billing'", str(ctx.exception))
++
+     def test_get_blueprint_unknown_raises(self):
+         with self.assertRaises(ValueError):
+             mcp_server.get_blueprint("does-not-exist", REPO_ROOT)
+@@ -94,9 +104,10 @@ def test_validate_idea_unavailable_without_extra(self):
+         self.assertIn("[validate]", result["note"])
+ 
+     def test_resolve_repo_root_raises_when_explicit_root_invalid(self):
++        path = Path("/nonexistent/path")
+         with self.assertRaises(FileNotFoundError) as ctx:
+-            mcp_server._resolve_repo_root(Path("/nonexistent/path"))
+-        self.assertIn("/nonexistent/path", str(ctx.exception))
++            mcp_server._resolve_repo_root(path)
++        self.assertIn(str(path), str(ctx.exception))
+ 
+     def test_resolve_repo_root_uses_package_fallback_when_none(self):
+         resolved = mcp_server._resolve_repo_root(None)
+@@ -107,9 +118,10 @@ def test_build_server_fails_fast_on_invalid_root(self):
+             import mcp.server.fastmcp  # noqa: F401
+         except ImportError:
+             self.skipTest("mcp SDK not installed (install via [mcp] extra)")
++        path = Path("/nonexistent/mmu/root")
+         with self.assertRaises(FileNotFoundError) as ctx:
+-            mcp_server.build_server(Path("/nonexistent/mmu/root"))
+-        self.assertIn("/nonexistent/mmu/root", str(ctx.exception))
++            mcp_server.build_server(path)
++        self.assertIn(str(path), str(ctx.exception))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_vibecheck.py b/tests/test_vibecheck.py
+index 0ea152d..b7e6ff9 100644
+--- a/tests/test_vibecheck.py
++++ b/tests/test_vibecheck.py
+@@ -151,5 +151,22 @@ def test_command_vibecheck_clean_project(self):
+             self.assertEqual(result.exit_code, 0)
+ 
+ 
++class WeakCryptoTests(unittest.TestCase):
++    def test_flags_md5_hashlib(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/auth.py", "hash = hashlib.md5(password)")
++            finding = vibecheck.check_weak_crypto(root, [root / "src/auth.py"])
++            self.assertEqual(finding.status, "warn")
++            self.assertIn("weak cryptography", finding.message)
++
++    def test_ok_with_secure_hash(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/auth.py", "hash = hashlib.sha256(password)")
++            finding = vibecheck.check_weak_crypto(root, [root / "src/auth.py"])
++            self.assertEqual(finding.status, "ok")
++
++
+ if __name__ == "__main__":
+     unittest.main()

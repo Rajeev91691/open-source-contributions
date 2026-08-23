@@ -1,0 +1,27 @@
+diff --git a/README.md b/README.md
+index b74156990..51164bcb6 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@ Claude Quickstarts is a collection of projects designed to help developers quick
+ 
+ ## Getting Started
+ 
+-To use these quickstarts, you'll need an Claude API key. If you don't have one yet, you can sign up for free at [console.anthropic.com](https://console.anthropic.com).
++To use these quickstarts, you'll need a Claude API key. If you don't have one yet, you can sign up for free at [console.anthropic.com](https://console.anthropic.com).
+ 
+ ## Available Quickstarts
+ 
+diff --git a/agents/README.md b/agents/README.md
+index 0b28c4c87..67626d51f 100644
+--- a/agents/README.md
++++ b/agents/README.md
+@@ -42,7 +42,7 @@ From this foundation, you can add domain-specific tools, optimize performance, o
+ 
+ ## Requirements
+ 
+-- Python 3.8+
++- Python 3.10+
+ - Claude API key (set as `ANTHROPIC_API_KEY` environment variable)
+ - `anthropic` Python library
+ - `mcp` Python library
+\ No newline at end of file
