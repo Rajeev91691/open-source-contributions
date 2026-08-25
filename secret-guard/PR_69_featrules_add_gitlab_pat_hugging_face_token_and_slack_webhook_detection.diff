@@ -1,0 +1,147 @@
+diff --git a/secretguard/rules.py b/secretguard/rules.py
+index c5c11f9..c515b4d 100644
+--- a/secretguard/rules.py
++++ b/secretguard/rules.py
+@@ -147,6 +147,24 @@ def _r(pattern, name, severity="medium", description=""):
+         severity="high",
+         description="HubSpot Private App Access Token.",
+     ),
++    _r(
++        r"glpat-[0-9a-z_-]{20,}",
++        "GitLab Personal Access Token",
++        severity="high",
++        description="GitLab Personal Access Token.",
++    ),
++    _r(
++        r"hf_[a-z0-9]{34}",
++        "Hugging Face Token",
++        severity="high",
++        description="Hugging Face User Access Token.",
++    ),
++    _r(
++        r"https://hooks\.slack\.com/services/T[a-z0-9_]{8,11}/B[a-z0-9_]{8,11}/[a-z0-9_]{24}",
++        "Slack Incoming Webhook",
++        severity="high",
++        description="Slack Incoming Webhook URL.",
++    ),
+     _r(
+         r"sk-[0-9a-fA-F]{32,}",
+         "Generic Secret Key",
+@@ -182,9 +200,7 @@ def _r(pattern, name, severity="medium", description=""):
+ 
+ # Charsets used for entropy scoring.
+ HEX_CHARS = set("0123456789abcdefABCDEF")
+-BASE64_CHARS = set(
+-    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+-)
++BASE64_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_")
+ 
+ ALPHANUMERIC = re.compile(r"[A-Za-z0-9_-]{12,}")
+ 
+@@ -341,4 +357,4 @@ def dotenv_secret_assignments(text):
+         key = match.group("key")
+         value = _parse_dotenv_value(match.group("rest"))
+         if value and SECRET_KEY_PATTERN.search(key):
+-            yield line_no, key, value
+\ No newline at end of file
++            yield line_no, key, value
+diff --git a/tests/test_rules.py b/tests/test_rules.py
+index 830cba1..61ce904 100644
+--- a/tests/test_rules.py
++++ b/tests/test_rules.py
+@@ -108,8 +108,7 @@ def test_discord_bot_token(self):
+         self.assertIn(
+             "Discord Bot Token",
+             rule_names(
+-                "token = 123456789012345678901234."
+-                "123456.123456789012345678901234567890"
++                "token = 123456789012345678901234.123456.123456789012345678901234567890"
+             ),
+         )
+ 
+@@ -161,6 +160,35 @@ def test_hubspot_access_token(self):
+             rule_names("token = pat-eu1-" + "a" * 32),
+         )
+ 
++    def test_gitlab_personal_access_token(self):
++        self.assertIn(
++            "GitLab Personal Access Token",
++            rule_names("token = glpat-1234567890abcdefghij"),
++        )
++        self.assertIn(
++            "GitLab Personal Access Token",
++            rule_names("token = glpat-abc-1234567890_defgh"),
++        )
++
++    def test_huggingface_token(self):
++        self.assertIn(
++            "Hugging Face Token",
++            rule_names("token = hf_1234567890abcdefghijklmnopqrstuvwx"),
++        )
++
++    def test_slack_incoming_webhook(self):
++        # Construct the URL dynamically to avoid triggering GitHub push protection
++        webhook_url = (
++            "https://hooks.slack.com/services/"
++            + "T01234567/"
++            + "B01234567/"
++            + "123456789012345678901234"
++        )
++        self.assertIn(
++            "Slack Incoming Webhook",
++            rule_names(f"webhook = {webhook_url}"),
++        )
++
+     def test_generic_secret_key(self):
+         self.assertIn(
+             "Generic Secret Key",
+@@ -223,9 +251,7 @@ class EntropyCandidateTest(unittest.TestCase):
+ 
+     def test_high_entropy_string_detected(self):
+         values = candidate_values("secret = 0123456789abcdef0123456789abcdef")
+-        self.assertTrue(
+-            any(len(v) >= self._MIN_HIGH_ENTROPY_LEN for v in values)
+-        )
++        self.assertTrue(any(len(v) >= self._MIN_HIGH_ENTROPY_LEN for v in values))
+ 
+     def test_short_string_skipped(self):
+         self.assertEqual(candidate_values("abc123"), [])
+@@ -236,11 +262,7 @@ def test_low_entropy_long_string_skipped(self):
+ 
+ class DotenvKeyTest(unittest.TestCase):
+     def test_flags_secret_key_names(self):
+-        text = (
+-            "GITHUB_TOKEN=ghp_abc\n"
+-            "AWS_SECRET_ACCESS_KEY=xyz\n"
+-            "PORT=8080\n"
+-        )
++        text = "GITHUB_TOKEN=ghp_abc\nAWS_SECRET_ACCESS_KEY=xyz\nPORT=8080\n"
+         keys = [key for _line, key, _value in dotenv_secret_assignments(text)]
+         self.assertIn("GITHUB_TOKEN", keys)
+         self.assertIn("AWS_SECRET_ACCESS_KEY", keys)
+@@ -285,6 +307,7 @@ def test_is_dotenv_path_excludes_committed_templates(self):
+                 is_dotenv_path(path), f"{path!r} should not be treated as a dotenv file"
+             )
+ 
++
+ class DotenvValueParsingTest(unittest.TestCase):
+     def test_export_prefix_is_detected(self):
+         text = "export GITHUB_TOKEN=ghp_abc123\n"
+@@ -330,7 +353,7 @@ def test_equals_inside_unquoted_value_is_kept(self):
+         text = "DB_TOKEN=abc=def\n"
+         items = list(dotenv_secret_assignments(text))
+         self.assertEqual(items[0][2], "abc=def")
+-        
++
+     def test_interpolated_variable_is_detected_and_not_resolved(self):
+         text = "API_KEY=${OTHER_SECRET}\n"
+         items = list(dotenv_secret_assignments(text))
+@@ -353,6 +376,5 @@ def test_non_dotenv_file_behavior_is_unaffected(self):
+         self.assertFalse(is_dotenv_path("config.py"))
+ 
+ 
+-
+ if __name__ == "__main__":
+-    unittest.main()
+\ No newline at end of file
++    unittest.main()
