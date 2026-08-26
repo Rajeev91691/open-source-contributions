@@ -1,0 +1,127 @@
+diff --git a/src/mmu_cli/vibecheck.py b/src/mmu_cli/vibecheck.py
+index f586a0d..c1573e5 100644
+--- a/src/mmu_cli/vibecheck.py
++++ b/src/mmu_cli/vibecheck.py
+@@ -289,6 +289,34 @@ def check_error_monitoring(root: Path, code_files: list[Path]) -> Finding:
+     )
+ 
+ 
++def check_disabled_ssl(root: Path, code_files: list[Path]) -> Finding:
++    """Discovers disabled SSL/TLS certificate verification (e.g. verify=False, rejectUnauthorized: false)."""
++    patterns = [
++        re.compile(r"\bverify\s*=\s*False\b", re.IGNORECASE),
++        re.compile(r"\brejectUnauthorized\s*:\s*false\b", re.IGNORECASE),
++        re.compile(r"\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0['\"]?", re.IGNORECASE),
++        re.compile(r"\bInsecureSkipVerify\s*:\s*true\b", re.IGNORECASE),
++    ]
++    offenders = []
++    for path in code_files:
++        if path.suffix.lower() not in {".py", ".js", ".ts", ".jsx", ".tsx", ".go"}:
++            continue
++        text = _read(path)
++        if any(pat.search(text) for pat in patterns):
++            offenders.append(_rel(path, root))
++
++    if offenders:
++        return Finding(
++            "disabled-ssl",
++            "P1",
++            "warn",
++            f"disabled SSL/TLS verification detected in {len(offenders)} file(s)",
++            hint="Disabling SSL/TLS verification exposes your application to Man-in-the-Middle (MitM) attacks. Enable certificate validation in production.",
++            files=offenders,
++        )
++    return Finding("disabled-ssl", "P1", "ok", "no disabled SSL/TLS verification detected")
++
++
+ def run_vibecheck(root: Path) -> list[Finding]:
+     from mmu_cli.cli import doctor_skip_paths, gather_code_files
+ 
+@@ -305,6 +333,7 @@ def run_vibecheck(root: Path) -> list[Finding]:
+     findings.append(check_cors(root, code_files))
+     findings.append(check_debug_mode(root, code_files))
+     findings.append(check_error_monitoring(root, code_files))
++    findings.append(check_disabled_ssl(root, code_files))
+     return findings
+ 
+ 
+diff --git a/tests/test_cli_unittest.py b/tests/test_cli_unittest.py
+index da995ae..ef496a2 100644
+--- a/tests/test_cli_unittest.py
++++ b/tests/test_cli_unittest.py
+@@ -66,12 +66,11 @@ def test_init_respects_existing_files_without_force(self) -> None:
+         self.assertIn("README.md", result.get("skipped", []))
+         self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "custom-readme\n")
+ 
++    @unittest.skipIf(sys.platform == "win32", "bash script execution is not supported on Windows")
+     def test_snapshot_command_runs_local_script(self) -> None:
+         script = self.root / "snapshot"
+         script.write_text(
+-            "#!/usr/bin/env bash\n"
+-            "set -euo pipefail\n"
+-            "echo 'snapshot-ok'\n",
++            "#!/usr/bin/env bash\nset -euo pipefail\necho 'snapshot-ok'\n",
+             encoding="utf-8",
+         )
+         os.chmod(script, 0o755)
+diff --git a/tests/test_mcp_server.py b/tests/test_mcp_server.py
+index 0b96fce..ef5d355 100644
+--- a/tests/test_mcp_server.py
++++ b/tests/test_mcp_server.py
+@@ -96,7 +96,7 @@ def test_validate_idea_unavailable_without_extra(self):
+     def test_resolve_repo_root_raises_when_explicit_root_invalid(self):
+         with self.assertRaises(FileNotFoundError) as ctx:
+             mcp_server._resolve_repo_root(Path("/nonexistent/path"))
+-        self.assertIn("/nonexistent/path", str(ctx.exception))
++        self.assertIn(str(Path("/nonexistent/path")), str(ctx.exception))
+ 
+     def test_resolve_repo_root_uses_package_fallback_when_none(self):
+         resolved = mcp_server._resolve_repo_root(None)
+diff --git a/tests/test_vibecheck.py b/tests/test_vibecheck.py
+index 0ea152d..c065ead 100644
+--- a/tests/test_vibecheck.py
++++ b/tests/test_vibecheck.py
+@@ -151,5 +151,43 @@ def test_command_vibecheck_clean_project(self):
+             self.assertEqual(result.exit_code, 0)
+ 
+ 
++class DisabledSslTests(unittest.TestCase):
++    def test_flags_verify_false(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/api.py", "requests.get(url, verify=False)")
++            finding = vibecheck.check_disabled_ssl(root, [root / "src/api.py"])
++            self.assertEqual(finding.status, "warn")
++            self.assertIn("disabled SSL/TLS verification", finding.message)
++
++    def test_flags_reject_unauthorized_false(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/index.js", "const agent = new https.Agent({ rejectUnauthorized: false });")
++            finding = vibecheck.check_disabled_ssl(root, [root / "src/index.js"])
++            self.assertEqual(finding.status, "warn")
++
++    def test_flags_node_tls_reject_unauthorized_zero(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/env.ts", "process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'")
++            finding = vibecheck.check_disabled_ssl(root, [root / "src/env.ts"])
++            self.assertEqual(finding.status, "warn")
++
++    def test_flags_go_insecure_skip_verify(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/main.go", "TLSClientConfig: &tls.Config{InsecureSkipVerify: true},")
++            finding = vibecheck.check_disabled_ssl(root, [root / "src/main.go"])
++            self.assertEqual(finding.status, "warn")
++
++    def test_ok_with_no_disabled_ssl(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            write(root, "src/api.py", "requests.get(url, verify=True)")
++            finding = vibecheck.check_disabled_ssl(root, [root / "src/api.py"])
++            self.assertEqual(finding.status, "ok")
++
++
+ if __name__ == "__main__":
+     unittest.main()
