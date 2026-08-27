@@ -1,0 +1,193 @@
+diff --git a/README.md b/README.md
+index 13bfed1..61e57d8 100644
+--- a/README.md
++++ b/README.md
+@@ -159,7 +159,7 @@ The FinOpsSentinel roadmap
+ - **Networking:** Unattached Network Interfaces (NICs), unassociated Network Security Groups (NSGs), and unlinked Route Tables.
+ - **Compute:** Empty App Service Plans (0 active sites hosted) and unattached VM snapshots older than 90 days.
+ - **Database:** Idle Serverless Azure SQL instances.
+-- [ ] **Resource Tagging Exclusions:** Skip production assets with explicit exclusion tags (e.g., Environment: Production, DoNotDelete: True).
++- [x] **Resource Tagging Exclusions:** Skip production assets with explicit exclusion tags (e.g., Environment: Production, DoNotDelete: True).
+ - [ ] **Dry-Run Diff Previews:** Output precise resource IDs and proposed deletion commands in terminal prior to asking for HITL approval.
+ 
+ ### Phase 3: High-Performance CLI & Multi-Cloud Scaling (Planned ≡ƒÜÇ _TO_DO_)
+diff --git a/myModule/azure_scanner.py b/myModule/azure_scanner.py
+index 993c7fd..7f16ef2 100644
+--- a/myModule/azure_scanner.py
++++ b/myModule/azure_scanner.py
+@@ -20,6 +20,23 @@ class AzureResourceScanner:
+         self.compute_client = ComputeManagementClient(self.credential, self.subscription_id)
+         self.network_client = NetworkManagementClient(self.credential, self.subscription_id)
+ 
++    def has_exclusion_tags(self, tags) -> bool:
++        """Checks if the resource tags contain any exclusion tags (case-insensitive)."""
++        if not tags or not isinstance(tags, dict):
++            return False
++        for key, val in tags.items():
++            k_lower = str(key).lower()
++            v_lower = str(val).lower()
++            if k_lower == "environment" and v_lower in ["production", "prod"]:
++                return True
++            if k_lower == "env" and v_lower in ["production", "prod"]:
++                return True
++            if k_lower == "donotdelete" and v_lower in ["true", "yes", "1"]:
++                return True
++            if k_lower == "do-not-delete" and v_lower in ["true", "yes", "1"]:
++                return True
++        return False
++
+     def scan_unattached_disks(self):
+         """Discovers managed disks where managed_by is None."""
+         print("≡ƒöì Scanning Azure Compute API for unattached Managed Disks...")
+@@ -29,6 +46,9 @@ class AzureResourceScanner:
+         for disk in disks:
+             # If disk.managed_by is None, the disk is NOT attached to any Virtual Machine
+             if disk.managed_by is None:
++                if self.has_exclusion_tags(disk.tags):
++                    print(f"    Γä╣∩╕Å Skipping excluded Managed Disk: {disk.name}")
++                    continue
+                 resource_group = disk.id.split("/")[4] if "/" in disk.id else "Unknown"
+                 
+                 # Estimate cost (~$0.05 per GB/month for Standard LRS)
+@@ -56,6 +76,9 @@ class AzureResourceScanner:
+         for ip in public_ips:
+             # If ip.ip_configuration is None, the IP address is sitting idle
+             if ip.ip_configuration is None:
++                if self.has_exclusion_tags(ip.tags):
++                    print(f"    Γä╣∩╕Å Skipping excluded Public IP: {ip.name}")
++                    continue
+                 resource_group = ip.id.split("/")[4] if "/" in ip.id else "Unknown"
+                 
+                 orphaned_ips.append({
+diff --git a/tests/test_azure_scanner.py b/tests/test_azure_scanner.py
+new file mode 100644
+index 0000000..82a54fe
+--- /dev/null
++++ b/tests/test_azure_scanner.py
+@@ -0,0 +1,126 @@
++import unittest
++from unittest.mock import MagicMock, patch
++from myModule.azure_scanner import AzureResourceScanner
++
++class TestAzureResourceScanner(unittest.TestCase):
++    @patch('myModule.azure_scanner.DefaultAzureCredential')
++    @patch('myModule.azure_scanner.ComputeManagementClient')
++    @patch('myModule.azure_scanner.NetworkManagementClient')
++    def setUp(self, mock_network_client_class, mock_compute_client_class, mock_credential_class):
++        self.subscription_id = "test-sub-1234"
++        self.scanner = AzureResourceScanner(self.subscription_id)
++        
++        self.mock_compute_client = self.scanner.compute_client
++        self.mock_network_client = self.scanner.network_client
++
++    def test_scan_unattached_disks(self):
++        mock_disk_attached = MagicMock()
++        mock_disk_attached.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk1"
++        mock_disk_attached.name = "disk1"
++        mock_disk_attached.managed_by = "some-vm"
++        mock_disk_attached.disk_size_gb = 128
++        mock_disk_attached.location = "eastus"
++        mock_disk_attached.tags = None
++
++        mock_disk_unattached = MagicMock()
++        mock_disk_unattached.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk2"
++        mock_disk_unattached.name = "disk2"
++        mock_disk_unattached.managed_by = None
++        mock_disk_unattached.disk_size_gb = 32
++        mock_disk_unattached.location = "eastus"
++        mock_disk_unattached.tags = None
++
++        self.mock_compute_client.disks.list.return_value = [mock_disk_attached, mock_disk_unattached]
++
++        results = self.scanner.scan_unattached_disks()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "disk2")
++        self.assertEqual(results[0]["status"], "Unattached")
++
++    def test_scan_unattached_disks_with_exclusion_tags(self):
++        mock_disk_prod = MagicMock()
++        mock_disk_prod.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk-prod"
++        mock_disk_prod.name = "disk-prod"
++        mock_disk_prod.managed_by = None
++        mock_disk_prod.disk_size_gb = 32
++        mock_disk_prod.location = "eastus"
++        mock_disk_prod.tags = {"Environment": "Production"}
++
++        mock_disk_no_delete = MagicMock()
++        mock_disk_no_delete.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk-nodelete"
++        mock_disk_no_delete.name = "disk-nodelete"
++        mock_disk_no_delete.managed_by = None
++        mock_disk_no_delete.disk_size_gb = 64
++        mock_disk_no_delete.location = "eastus"
++        mock_disk_no_delete.tags = {"DoNotDelete": "True"}
++
++        mock_disk_dev = MagicMock()
++        mock_disk_dev.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/disks/disk-dev"
++        mock_disk_dev.name = "disk-dev"
++        mock_disk_dev.managed_by = None
++        mock_disk_dev.disk_size_gb = 16
++        mock_disk_dev.location = "eastus"
++        mock_disk_dev.tags = {"Environment": "Development"}
++
++        self.mock_compute_client.disks.list.return_value = [mock_disk_prod, mock_disk_no_delete, mock_disk_dev]
++
++        results = self.scanner.scan_unattached_disks()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "disk-dev")
++
++    def test_scan_unassigned_public_ips(self):
++        mock_ip_assigned = MagicMock()
++        mock_ip_assigned.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip1"
++        mock_ip_assigned.name = "ip1"
++        mock_ip_assigned.ip_configuration = MagicMock()
++        mock_ip_assigned.ip_address = "1.2.3.4"
++        mock_ip_assigned.location = "eastus"
++        mock_ip_assigned.tags = None
++
++        mock_ip_unassigned = MagicMock()
++        mock_ip_unassigned.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip2"
++        mock_ip_unassigned.name = "ip2"
++        mock_ip_unassigned.ip_configuration = None
++        mock_ip_unassigned.ip_address = "5.6.7.8"
++        mock_ip_unassigned.location = "eastus"
++        mock_ip_unassigned.tags = None
++
++        self.mock_network_client.public_ip_addresses.list_all.return_value = [mock_ip_assigned, mock_ip_unassigned]
++
++        results = self.scanner.scan_unassigned_public_ips()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "ip2")
++        self.assertEqual(results[0]["status"], "Unassociated")
++
++    def test_scan_unassigned_public_ips_with_exclusion_tags(self):
++        mock_ip_prod = MagicMock()
++        mock_ip_prod.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip-prod"
++        mock_ip_prod.name = "ip-prod"
++        mock_ip_prod.ip_configuration = None
++        mock_ip_prod.ip_address = "9.9.9.9"
++        mock_ip_prod.location = "eastus"
++        mock_ip_prod.tags = {"env": "prod"}
++
++        mock_ip_dev = MagicMock()
++        mock_ip_dev.id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip-dev"
++        mock_ip_dev.name = "ip-dev"
++        mock_ip_dev.ip_configuration = None
++        mock_ip_dev.ip_address = "8.8.8.8"
++        mock_ip_dev.location = "eastus"
++        mock_ip_dev.tags = {"env": "dev"}
++
++        self.mock_network_client.public_ip_addresses.list_all.return_value = [mock_ip_prod, mock_ip_dev]
++
++        results = self.scanner.scan_unassigned_public_ips()
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0]["name"], "ip-dev")
++
++    def test_scan_all(self):
++        self.mock_compute_client.disks.list.return_value = []
++        self.mock_network_client.public_ip_addresses.list_all.return_value = []
++
++        results = self.scanner.scan_all()
++        self.assertEqual(results, [])
++
++if __name__ == "__main__":
++    unittest.main()
