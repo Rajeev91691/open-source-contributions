@@ -1,0 +1,56 @@
+diff --git a/secretguard/rules.py b/secretguard/rules.py
+index e6055c5..7f31912 100644
+--- a/secretguard/rules.py
++++ b/secretguard/rules.py
+@@ -196,6 +196,18 @@ RULES = [
+         severity="high",
+         description="MongoDB connection URI containing credentials.",
+     ),
++    _r(
++        r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{17,21}/[a-z0-9_-]{68}",
++        "Discord Webhook URL",
++        severity="high",
++        description="Discord incoming webhook URL.",
++    ),
++    _r(
++        r"\brediss?://[^:\s/]*:[^@\s/]+@(?:[A-Za-z0-9.-]+|\[[0-9a-f:]+\])(?::\d+)?(?:/[^\s]*)?",
++        "Redis Connection URI",
++        severity="high",
++        description="Redis connection URI containing credentials.",
++    ),
+     _r(
+         r"sk-[0-9a-fA-F]{32,}",
+         "Generic Secret Key",
+diff --git a/tests/test_rules.py b/tests/test_rules.py
+index ff2cdd4..121eb2e 100644
+--- a/tests/test_rules.py
++++ b/tests/test_rules.py
+@@ -241,6 +241,28 @@ class RuleDetectionTest(unittest.TestCase):
+             rule_names("db = mongodb+srv://user:password@cluster.example.com/mydb"),
+         )
+ 
++    def test_discord_webhook_url(self):
++        webhook = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd"
++        self.assertIn(
++            "Discord Webhook URL",
++            rule_names(f"url = {webhook}"),
++        )
++        canary = "https://canary.discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcd"
++        self.assertIn(
++            "Discord Webhook URL",
++            rule_names(f"url = {canary}"),
++        )
++
++    def test_redis_connection_uri(self):
++        self.assertIn(
++            "Redis Connection URI",
++            rule_names("db = redis://user:password@localhost:6379"),
++        )
++        self.assertIn(
++            "Redis Connection URI",
++            rule_names("db = rediss://:mypassword@host.domain.com:6380/0"),
++        )
++
+     def test_generic_secret_key(self):
+         self.assertIn(
+             "Generic Secret Key",
